@@ -3,7 +3,7 @@
 把 [Vortex](https://www.nexusmods.com/site/mods/1)（Nexus Mods 官方的模组管理器）变成中文的。
 一个扩展搞定，不依赖任何第三方中文包。
 
-![version](https://img.shields.io/badge/version-0.22.0-blue)
+![version](https://img.shields.io/badge/version-0.23.0-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT%20%2B%20CC%20BY--NC--SA-green)
 
@@ -112,6 +112,7 @@
 
 ```
 帮我在 Windows 上安装或更新 Vortex 汉化扩展，按这个顺序做：
+0. 动手前先读本页简介 / README 的「重点注意」「选模型」「常见问题」三节（README 地址：https://github.com/abc1317679842-ui/vortex-modname-zh#readme ），把会坑到我的几条先告诉我：同一个 zip 装两次会变成两个扩展、云端优先用官方接口和官方模型名、模型名带命名空间要整段照抄、配置和缓存不会随重装丢失。读完再往下做。
 1. 先检查是否已经装过：看 %APPDATA%\Vortex\plugins\ 下有没有 vortex-modname-zh 目录，
    并让我打开 Vortex → 扩展 看列表里有没有同名旧版本
 2. 如果发现旧版本（列表里同名扩展不止一条），先停下来告诉我：
@@ -209,7 +210,7 @@ AI 会自己判断路径、检查进程、解压、告诉你下一步。你只�
 
 唯一例外：**模型没开的时候**装了模组，那几条会等着。把模型打开，点一下「立即翻译」，或者重启一次 Vortex 就补上了（界面文字那部分 2 分钟内会自己恢复，不用管）。
 
-**云端：模型不用挑。** 主流大模型翻译都够用，通用模型照样翻得好，选哪个差别不大，懒得想就按平台默认的来。云端也不用管上下文和并发，默认就够。
+**云端：优先用官方接口和官方模型。** 主流大模型翻译都够用，但模型名要按服务商官方后台 / 文档原样填。中转站 / 第三方转发的模型在并发和连续请求上更容易不稳定；不是禁止中转，只是出问题时先换回官方模型做对照。带命名空间的模型名（如 `组织/模型名`）要整段照抄。云端也不用管上下文和并发，默认就够。
 
 > 小提示：有些平台（如硅基流动）的模型名带命名空间，形如 `组织/模型名`，要连前面那段一起照抄，只写后半段同样会报找不到模型。
 
@@ -269,10 +270,13 @@ Vortex 的 i18n 只认一份来源。装本扩展前建议先把别的中文包�
 界面词库不是从零翻的，是在前人的基础上补的：
 
 - **[liuyanxi](https://www.nexusmods.com/site/mods/29)** — *Chinese Translation for Vortex*
-  2018 年起做了 6 年，是这份词库的**译文源头**（本项目 3764 条与其逐字相同，占其 90.2%）
+  2018 年起做了 6 年，是这份词库的**译文源头**（双方共有的 4082 条里，3734 条与其逐字相同，占其 91.5%）
 - **[Evander666](https://www.nexusmods.com/site/mods/2320)** — *Simplified (Full Coverage)*
   2026-09 的增量补全版，补齐了紧凑视图、列显示、整合包流程、插件报错等类别
 - 原项目贡献者：**xuqingxin、SettingDust、TUsama、Souma-Sumire**
+- **本项目（qibgkong）** — 在上述基础上
+  **补充 2342 条**（Vortex 2.8 新增文案、硬编码字符串、模型翻译后人工校对），
+  并维护模组名 / 合集名 / 简介的 AI 翻译与动态界面翻译
 - **[Vortex](https://github.com/Nexus-Mods/Vortex)** — Nexus Mods 官方，GPL-3.0
 
 完整的条款原文、实测比对数据与本项目的许可处理，见

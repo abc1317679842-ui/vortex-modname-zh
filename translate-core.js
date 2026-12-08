@@ -245,6 +245,25 @@ function normalizeCaseKeepMasks(t) {
     .join('');
 }
 
+/** 纯驼峰融合名按词拆开（F-023-34）。命中返回拆好的串，不命中返回 ''。
+ *
+ *  为什么只在「送模型」这一侧拆、键不换：`texts`/`items` 的下标决定译文写回哪一条，
+ *  键一动，cache 里就多出一条 DOM 上根本不存在的原文，下次重扫照样 miss。
+ *
+ *  判据（宁窄勿宽，避免把品牌拆坏）：
+ *   - 整条只有 ASCII 字母，长度 10~48；
+ *   - 必须是 ≥3 段「首字母大写 + 小写」=='[A-Z][a-z]+'，段与段之间没有任何分隔符；
+ *   - 首段也必须是小写结尾 → `KTPixelWorks`（KT 全大写）不拆，`EVE2Scarlet`（含数字）不拆，
+ *     `SmoothFix` / `StellarBlade`（只有 2 段）不拆。
+ *  遮罩过的条目带 `『』`，天然不命中；所以品牌词库里的名字一条都不会被拆。
+ */
+function decamelComposite(t) {
+  const s = String(t == null ? '' : t);
+  if (s.length < 10 || s.length > 48) return '';
+  if (!/^[A-Z][a-z]+(?:[A-Z][a-z]+){2,}$/.test(s)) return '';
+  return s.replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
 /** 专用工具 / 框架 / 脚本扩展器名（0.18 新增）。en === zh：模组名里必须原样保留。
  *
  *  为什么需要：这些词是玩家认路的路标，译成中文就找不到东西了。0.18 实测
@@ -929,7 +948,8 @@ function isLocalBase(base) {
 
 /** 按地址给出工程参数档位（唯一一份）。
  *  F-019-22 / §5.2：调的是我方能算的工程旋钮，**不是各家 thinking 强度**
- *  （F-019-17 ⛔：reasoning_effort / thinkingBudget / enable_thinking 一律不碰），
+ *  （F-019-17 ⛔：扩展不主动注入 reasoning_effort / thinkingBudget / enable_thinking；
+ *    F-023 例外：用户在设置页自填的字段经 extraBody 原样透传，扩展自身仍不猜不内置），
  *  也不按模型名分叉。用户已配的 concurrency / requestDelayMs / batchCharBudget
  *  一律不覆盖 —— 分档只改「探测失败时的 fallback」与「每组条数上限」。
  *  ctxFallback 是「probeContext 探测失败时的窗口估值」，**不是给模型设上限卡**（§5.3）：
@@ -1194,8 +1214,20 @@ function extraBodyFields(raw) {
   // F-023-02b（反向审计 P1-2）：stream/tools/n/response_format 会改变响应形态 ——
   // stream=true 让服务端回 SSE，readChatCompletion 的 JSON.parse 直接抛；
   // tools 触发工具调用分支、n 让 choices 变成多条。这些一律不许用户覆盖。
-  const banned = ['model', 'messages', 'temperature', 'max_tokens', 'stream', 'tools', 'tool_choice', 'n', 'response_format'];
-  const out = {};
+  // 二次审计 P2-2：functions/function_call 触发老式工具调用让 content 变空；
+  // max_completion_tokens 在认这个别名的服务端会压掉 max_tokens 预算导致截断；
+  // stop 让输出提前截断；logprobs 改响应形态 —— 全部并入禁用。
+  // 二次审计 P3-1：__proto__/constructor/prototype 是原型键，write 到 {} 上会改原型
+  // 或作为自有键透传，一律跳过（payload 只该有用户真正要发的业务字段）。
+  // 0.22.1 终审 P2-2：再补 5 个会破坏响应形态/截断输出的字段。
+  // 注意：reasoning / reasoning_effort / thinking / enable_thinking / thinkingConfig /
+  // thinkingBudget 是各家关思考指令的**核心写法**（功能用途所在），绝不能进 banned。
+  const banned = ['model', 'messages', 'temperature', 'max_tokens', 'stream', 'tools', 'tool_choice', 'n', 'response_format',
+    'functions', 'function_call', 'max_completion_tokens', 'stop', 'logprobs', '__proto__', 'constructor', 'prototype',
+    'stop_sequences', 'max_output_tokens', 'modalities', 'audio', 'text',
+    // 第七轮 P3-1：网关/兼容层也认 camelCase 输出预算别名，同样能把输出压到 1 token。
+    'maxOutputTokens', 'maxTokens', 'maxCompletionTokens'];
+  const out = Object.create(null);
   for (const k of Object.keys(j)) {
     if (banned.indexOf(k) !== -1) continue;
     out[k] = j[k];
@@ -1203,20 +1235,122 @@ function extraBodyFields(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+/** F-0221-10（0.22.1，用户 12:18 裁决）：只看模型名判断是否为「需要新参数的推理模型」。
+ *  推翻 F-019-15「不按厂商分叉」——用户明确要求按模型名自适应关思考兼容。
+ *  依据（多源 H）：微软 Azure reasoning 文档 + OpenAI error-codes + genkit PR6324
+ *  + Cherry Studio reasoningModelTransform：o1/o3/o4/codex-mini、gpt-5/gpt-6 全系
+ *  拒绝 max_tokens 和 temperature，只认 max_completion_tokens。
+ *  必须排除 gpt-5-chat / gpt-5.x-chat（普通对话模型，仍用 max_tokens）。
+ *  自包含（不引模块级常量、正则不用 {n} 量词）：沙箱按函数名抽源码可直接 new Function。 */
+function reasoningModelNeedsNewParams(model) {
+  const m = String(model == null ? '' : model).trim().toLowerCase();
+  if (!m) return false;
+  // 二次审计 P1-1 + 第三轮终审 P3：模型名常带「厂商前缀 / 标签后缀」，分隔符三种写法都有：
+  //   openai/gpt-5、gateway/aliyun/gpt-6.1-sol（/ 前缀）；
+  //   openai:gpt-5、provider:gpt-6（: 厂商在前）、gpt-5:latest（: 标签在后）；
+  //   gpt-5@2026、gpt-5@2026:tag（@ 版本标签）。
+  // 冒号左右谁是模型不固定，猜「取哪一段」必错一种。改为按 / : @ 全切成段逐段判：
+  // 任一段命中 chat 普通对话例外 → false；否则任一段命中推理特征 → true。
+  // 不依赖顺序约定，也不用 {n} 量词（沙箱抽函数按花括号配平）。
+  const segs = m.split(/[\/:@]/).filter(Boolean);
+  if (!segs.length) return false;
+  // 用户 2026-12-08 21:17 裁决：「按前缀来」——用**前缀规律**判定，不枚举具体版本号。
+  // 理由：枚举到 gpt-6 就收手的写法，在 gpt-7 / o5 出现时必然失配，只能等下个版本改代码；
+  // 而 OpenAI 这条线的规律是稳定的（o 系 + gpt-N，N≥5 均为推理模型、只认 max_completion_tokens）。
+  // 代价：万一将来 gpt-7 改回认 max_tokens 会误判 —— 由 400 后的自动换参数重试兜底
+  //      （见 llmTranslate 的 dialectFallback），不靠改名单补救。
+  for (const s of segs) {
+    // 普通对话模型例外：gpt-5-chat / gpt-6-chat / gpt-5.1-chat / o1-chat 接受 max_tokens，不能误伤。
+    if (/^gpt-?\d+(\.[0-9]+)?-chat/.test(s)) return false;
+    if (/^o\d+-chat/.test(s)) return false;
+  }
+  for (const s of segs) {
+    // o 系 + 一位以上数字：o1/o3/o4/o5…o9（含 -mini/-pro/-deep-research 等后缀）。
+    if (/^o\d+(-|$)/.test(s)) return true;
+    if (/^codex-mini/.test(s)) return true;
+    // gpt-N 且主版本 ≥5（gpt-5/6/7/9/10、gpt-5.1、gpt-6-sol、gpt-5-codex…）。
+    const gm = s.match(/^gpt-(\d+)/);
+    if (gm && Number(gm[1]) >= 5) return true;
+  }
+  return false;
+}
+
+/** 400 错误统一分类（第四轮终审根治：core 与诊断共用同一判据，杜绝两份正则分叉）。
+ *  前四轮反复踩坑的根因：core 的 isExtraBodyReject 与 index 的 apiErrHint 各写一套
+ *  「窗口 vs 字段 vs 核心参数」正则，各补一次措辞就分叉一次（context_length 空格/下划线、
+ *  n_ctx/context size、invalid+exceed、temperature…）。这里一次性把三类收敛到一处。
+ *  顺序要紧：① 窗口信号先识别（exceed/maximum/requested/n_ctx/…），因为
+ *  "invalid parameter context_length: 20000 exceeds maximum" 有 invalid+parameter+context_length
+ *  但语义是「值超窗口」，不能判成字段被拒；② 核心参数（扩展自己发的）；
+ *  ③ 真窗口超限；④ 用户字段被拒。互斥且完备。返回四个布尔，调用方各取所需。
+ *  自包含（不引模块级常量、正则不用 {n} 量词）：沙箱抽函数可直接 new Function。 */
+function classifyHttp400(body) {
+  // F-023-07（2026-12-09 审计）：先剥掉 JSON **结构字段值**再匹配。
+  // 真实 OpenAI 兼容响应一定带 `"type":"invalid_request_error"`，而 key 判据是
+  // 「api_key 前后 30 字符内出现 invalid/incorrect/…」，那个 type 里的 invalid
+  // 会把「field api_key is deprecated」顶成密钥失效 —— 用户跑去重填密钥，实际是字段废弃。
+  // 只剥 type / status；**code 不能剥**：真密钥错常常只有 `"code":"invalid_api_key"` 这一处线索。
+  const raw = String(body == null ? '' : body).toLowerCase();
+  // 注意用 \x22 代替字面双引号：测试里的 extractFn 按花括号配平抽函数，
+  // 源码正则里出现裸引号会让它误判字符串起点、当场错位（MEMORY 里记过的坑）。
+  const t = raw.replace(/\x22(?:type|status)\x22\s*:\s*\x22[^\x22]*\x22/g, '');
+  // ① 密钥：先认。第五轮 P1-1 —— "invalid api key" 里的 key 绝不能落进下面的 field 正则，
+  //    否则 core 判成用户字段被拒追加"清空指令框"，而诊断说密钥，两处打架。
+  // 裸 api[_-]?key 不算密钥错（"field api_key is deprecated" 是字段问题不是密钥失效）——
+  // 必须与 invalid/incorrect/rejected/expired/missing 等失败词共现才判 KEY（第六轮 P2）。
+  // 裸 authentication 太宽（F-023-07）：`authentication method not supported` 是
+  // 「认证方式不支持」（字段类，改配置就好），不是密钥失效。要求与失败词共现才判 KEY。
+  const key = /invalid api key|incorrect api key|unauthorized|authentication\s*(?:fail|error|require|reject|denied|expired|invalid|missing|incorrect)|(?:invalid|incorrect|rejected|expired|missing|wrong|bad|unknown|not valid|not found)[\s\S]{0,30}api[_\s-]?key|api[_\s-]?key[\s\S]{0,30}(?:invalid|incorrect|rejected|expired|missing|wrong|bad|unknown|not valid|not found)/i.test(t);
+  // ② 余额/额度。
+  // billing 用**未剥字段值的 raw**：OpenAI 的额度错就写在 `"type":"insufficient_quota"` 里，
+  // 剥掉 type 会让这条线索消失（F-023-07 实测：剥完 BILL 被判成 N）。
+  const billing = /insufficient_quota|credit_balance_exhausted|billing_hard_limit|spend_limit|usage_limit|no remaining credit|insufficient balance|余额不足|额度/i.test(raw);
+  // ③ 显式字段拒绝：服务端**点名字段名说它不认**（unknown/unsupported/deprecated/not a valid…）。
+  //    这一类必须先于窗口信号判定 —— 否则 "unknown field n_ctx" / "unsupported parameter
+  //    context_length" 会被窗口词卷进 W，进而 learnCtxFrom400 按报错数字改小缓存窗口。
+  //    判据：拒绝词 + 字段措辞，且**不含**值超限语义（exceed/maximum/too long/超出/上限）。
+  // ③ 值超限语义：exceed/maximum/too long + 中文 超出/超过/上限/最长。
+  //    **requested 不进这一条**（第八轮 B-1 回归）：真实报错里 "The requested parameter
+  //    'thinking' is not supported" / "Requested parameter reasoning_effort is not supported"
+  //    是典型字段拒绝，把 requested 当值超限会把 F 类整体压成 N，用户按「查模型名/地址」
+  //    永远查不出问题。真窗口报错里的 requested 一定同时带 tokens/length/size/exceeds，
+  //    由下一行的带值写法兜住，不靠裸 requested。
+  const reject = /unknown|unrecogniz|unsupport|not support|not allow|not a valid|not valid|additional propert|extra_body|unexpected|invalid|deprecated|obsolete|参数|字段|不允许|不支持|不合法/.test(t);
+  // method / scheme / 方式：`authentication method not supported` 是「认证方式不支持」
+  // （改配置就好），不补这几个词它会被判成 N（未分类），用户拿不到方向（F-023-07）。
+  const field = /field|param|argument|option|propert|method|scheme|参数|字段|方式/.test(t);
+  const valueOver = /exceed|maximum|too long|超出|超过|上限|最长/i.test(t)
+    // F-023-07（2026-12-09 审计）：国产服务商爱用「过长」（"请求过长，请缩短输入"），
+    // 旧词表只有「最长/超出/上限」，这类报错被判成 N（未分类）→ 用户不知道该缩短输入。
+    // 只加「X 过长」词组，不加裸「过长」—— 否则「文件名过长」这类非窗口报错会被卷进 W。
+    || /请求过长|输入过长|内容过长|上下文过长|消息过长|文本过长|提示过长|字数过长/.test(t)
+    || /requested\s+\d|requested\s+.{0,14}(?:tokens?|length|size|context)/i.test(t);
+  const explicitFieldReject = reject && field && !valueOver;
+  // ④ 窗口信号：只认「值超限」语义（英文 exceed/maximum/too long/requested + 中文 超出/超过/上限）。
+  //    第七轮结构性收口：**字段名本身永不算窗口信号**（n_ctx / messages / context_length 都只是
+  //    字段名），彻底断掉「一处处补字段名」的死循环；显式字段拒绝时也不算窗口。
+  const windowSignal = !explicitFieldReject && valueOver;
+  // ⑤ 核心参数被拒：扩展自己发的 max_tokens/max_completion_tokens/temperature，不是用户的锅。
+  //    \b 边界防 max_tokens 误匹配 max_completion_tokens；窗口信号为真时不判
+  //    （"max_tokens exceeds maximum allowed" 是输出值超窗口，归 W 不归 C）。
+  const coreParam = !windowSignal && /\bmax_tokens\b|\bmax_completion_tokens\b|\btemperature\b/i.test(t);
+  // ⑥ 真窗口超限：窗口信号 + 窗口词（值超限必须落在窗口/输出参数语境上，避免
+  //    "requested 3 items exceeds maximum 2" 这类非窗口报错混进来）。
+  const contextWord = /context[\s_]?length|context[\s_]?size|context[\s_]?window|上下文|请求过长|输入过长|内容过长|消息过长|文本过长|提示过长|n_ctx|too long|messages|max_tokens|max_completion_tokens|temperature|tokens?|字数|长度/i.test(t);
+  const contextOver = windowSignal && contextWord;
+  // ⑦ 用户字段被拒：显式字段拒绝，且不是密钥/余额/核心参数/真窗口中的任何一种。
+  //    deprecated/obsolete 也算拒绝（"field api_key is deprecated" = 服务端不认这个字段）；
+  //    裸 api_key 仍不判密钥失效（第六轮 P2）。
+  const fieldReject = !key && !billing && !coreParam && !contextOver && explicitFieldReject;
+  // 单一结论 kind：core 分类一次→编码进抛错串→诊断直接读，诊断不再对截断串重分类。
+  const kind = key ? 'KEY' : billing ? 'BILL' : coreParam ? 'C' : contextOver ? 'W' : fieldReject ? 'F' : 'N';
+  return { kind, key, billing, coreParam, contextOver, fieldReject, windowSignal, contextWord };
+}
+
 /** F-023-04：判断一条 400 错误体是不是「自定义字段不被接受」而非上下文超限。
- *  提供 extraBody 时，服务端可能因为不认 thinking 等字段直接 400；这类 400 的报错体
- *  若含 context 字样会误导 learnCtxFrom400 学出一个假窗口，把好端端的窗口砍半。
- *  这里只认「字段/参数名被拒」的措辞，且不含 context 字样才判 true，宁可漏判不误判。 */
+ *  保留给既有测试与调用点；判据已收敛到 classifyHttp400，只取 fieldReject。 */
 function isExtraBodyReject(body) {
-  const t = String(body == null ? '' : body).toLowerCase();
-  // 先认「明确是窗口超限」的措辞并直接排除：这类带 exceeded/maximum/requested 等词，
-  // 必须交给 learnCtxFrom400。原实现反过来先排 context/token/length，导致
-  // 「unsupported parameter: context_length (8192)」被当成窗口报错学出假窗口（反向审计 P1-3）。
-  if (/exceed|maximum context|context window|requested|too long|n_ctx/i.test(t)) return false;
-  // 字段/参数被拒的强特征：英文措辞 + 中文服务端措辞都认（反向审计 P2-4）。
-  const reject = /unknown|unrecogniz|unsupport|not support|not allow|additional propert|extra_body|unexpected|invalid|参数|字段|不允许|不支持|不合法/.test(t);
-  const field = /field|param|key|argument|option|propert|参数|字段/.test(t);
-  return reject && field;
+  return classifyHttp400(body).fieldReject;
 }
 
 async function llmTranslate(cfg, texts, modeOverride, extraRule) {
@@ -1241,6 +1375,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     if (texts.every(wholeBrand)) {
       const allKept = texts.map((t) => t);
       try { allKept._rejects = new Set(); } catch (e) { /* ignore */ }
+      // 整批都是品牌词 → 本来就不该翻译，标 noop 让上层别再重试
+      try { allKept._noop = new Set(texts.map((t) => String(t))); } catch (e) { /* ignore */ }
       return allKept;
     }
     // 混合批：摘出品牌条目，剩下的照常发，最后按原位拼回。
@@ -1256,6 +1392,12 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     const merged = texts.slice();
     restPos.forEach((orig, j) => { merged[orig] = out[j]; });
     try { merged._rejects = out._rejects || new Set(); } catch (e) { /* ignore */ }
+    // 摘出去的品牌条目也算 noop，别让上层为它们累加重试计数
+    try {
+      const np = new Set(out && out._noop ? out._noop : []);
+      for (const [i, t] of kept) np.add(String(t));
+      merged._noop = np;
+    } catch (e) { /* ignore */ }
     return merged;
   }
 
@@ -1263,7 +1405,20 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   // 以前是 slice(0, 200)，而 gamenames 按字母序排，第 200 条是 Dragon's Dogma，
   // 巫师3 / 天际 / 法环 / 辐射4 全在尾部 —— 86 款可用游戏只剩 18 款进得了提示词，
   // 等于「最需要的对照最先被砍掉」。
-  const userTerms = (cfg.terms || []).slice(0, 200);
+  // F-023-28（2026-12-09 真机驱动）：用户术语里的「单个普通英文词」不参与遮罩。
+  //   真机实录：用户填了 `Blood => 血迹`（17 条通用词之一），于是
+  //     `Luminous Blood Edge` → `Luminous 『血迹』 Edge`
+  //   —— 整串被切成「英文 + 中文 + 英文」，模型只处理遮罩那段，`Luminous` / `Edge`
+  //   原样留英文，屏幕上就是 `Luminous 血迹 Edge`；旧词库时代遮成 `Luminous 『血迹之刃』`
+  //   则得到 `Luminous 血迹之刃`。两种半中半英都是这一条造成的，与模型质量无关。
+  //   判据由 index.js 的 broadMaskSkip 算好放进来（它才拿得到 en-freq 常用词表）；
+  //   core 这边只按名单跳过，名单为空/缺省时行为完全不变（向后兼容）。
+  const maskSkipLower = Array.isArray(cfg && cfg.maskSkip)
+    ? cfg.maskSkip.map((w) => String(w).toLowerCase())
+    : [];
+  const userTerms = (maskSkipLower.length
+    ? (cfg.terms || []).filter((t) => maskSkipLower.indexOf(String((t && t.en) || '').toLowerCase()) === -1)
+    : (cfg.terms || [])).slice(0, 200);
   const blob = texts.join('\n');
   const gameTerms = [];
   let plainTermN = 0;
@@ -1310,10 +1465,18 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     ? texts.map((t) => applyTerms(t, maskTerms, 'mask'))
     : texts.slice();
   const payloadList = (mode === 'mod') ? masked.map(normalizeCaseKeepMasks) : masked;
+  // F-023-34（2026-12-09 真机实证）：**驼峰融合名模型一律原样返回**，然后被判 noop。
+  // 证据：`noop learned (no retry) {"n":1,"sample":["EveFlightRework"]}`（见 18:35 / 19:04 两次），
+  // 界面上「EveFlightRework」永远英文（用户 12-09 03:0x 四张截图）。同批还有 EVE2Scarlet / EveRedux。
+  // 成因：整条就是几个英文单词粘在一起，没有任何空格，模型把它当标识符/专名，直接吐回原文。
+  // 处理：送模型前把**纯驼峰融合名**按词拆开（EveFlightRework → Eve Flight Rework），
+  // 键仍是原文（items 下标不变、cache 仍按原串写），只换发出去的那份文本。
+  // 遮罩过的条目不动（`『CET』` 之类带符号，正则根本命中不了）——品牌词库因此天然免疫。
+  const sendList = payloadList.map((s) => decamelComposite(s) || s);
 
   // 路径占位保护（mod 名里基本没有路径，只为 html/ui 的说明书、报错提示服务）
-  const boxes = payloadList.map(() => ({ seq: 1, map: new Map() }));
-  const safeList = payloadList.map((t, i) => protectPaths(t, boxes[i]));
+  const boxes = sendList.map(() => ({ seq: 1, map: new Map() }));
+  const safeList = sendList.map((t, i) => protectPaths(t, boxes[i]));
 
   // F-021-12（0.21）：**没有可译内容**的条目直接原样返回，不送模型。
   // 实测：输入是纯 URL（`https://github.com/...`），`protectPaths` 把它换成 `{{P1}}`，
@@ -1355,6 +1518,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     const allSame = (list) => {
       const cp = list.map((x) => passthru(x));
       try { cp._rejects = new Set(); } catch (e) { /* ignore */ }
+      // 一个可译字母都没有（纯符号/纯中文/纯链接）→ 无需翻译，不该被上层当失败重试
+      try { cp._noop = new Set(list.map((x) => String(x))); } catch (e) { /* ignore */ }
       return cp;
     };
     if (noopIdx.length === texts.length) return allSame(texts);
@@ -1364,6 +1529,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     const merged = texts.map((x) => passthru(x));
     restPos.forEach((orig, j) => { merged[orig] = out[j]; });
     try { merged._rejects = (out && out._rejects) || new Set(); } catch (e) { /* ignore */ }
+    try { merged._noop = new Set(noopIdx.map((i) => String(texts[i]))); } catch (e) { /* ignore */ }
     return merged;
   }
 
@@ -1431,9 +1597,11 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     e.code = 'CTX_OVER';
     throw e;                                                 // 上层把这批劈半重发
   }
-  // F-019-15：见 outBudgetOf 注释。统一实现，不识别本地/云端 —— 本地 4K 窗口算出的
-  // room 会把预算自然卡住，云端窗口大就自然放开，不需要按地址分叉，也不需要发任何
-  // 厂商专属的「关思考」字段（各家拼法不同、实测 28% 路由不认，见版本文档 §5.1）。
+  // F-019-15：见 outBudgetOf 注释。预算统一算，不识别本地/云端 —— 本地 4K 窗口算出的
+  // room 会把预算自然卡住，云端窗口大就自然放开，输出量不按地址分叉。
+  // F-0221-10（用户 12:18 裁决推翻旧的"不按厂商分叉"）：**参数名**按模型名自适应 ——
+  // o/gpt-5/gpt-6 系改发 max_completion_tokens 且不带 temperature（见 reasoningModelNeedsNewParams），
+  // 这不是"关思考字段"也不是按地址分叉，是 OpenAI 推理模型强制的参数约定。
   const outTokens = outBudgetOf(want, room);
 
   // F-023-01~03：用户自填的额外请求体字段（如关思考指令）。解析失败按空处理，
@@ -1446,27 +1614,56 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
 
   // 一次 POST（含原有 429/502/503/504 退避，最多两次）。抽成闭包是为了让
   // 「空正文 + finish_reason=length → 加倍预算重发一次」复用同一套退避逻辑。
-  const postChat = async (tokens) => {
-    const payload = JSON.stringify(Object.assign({}, eb || {}, {
+  // F-0221-10：按模型名自适应输出参数。推理模型（o/gpt-5/gpt-6 系）拒绝 max_tokens 和
+  // temperature，只认 max_completion_tokens —— 这两项必须整组切，只改一个照样 400。
+  // 普通模型（含 gpt-5-chat）保持 0.22 的原样，空配置字节等价不受影响。
+  const needsNewParams0 = reasoningModelNeedsNewParams(model);
+  const postChat = async (tokens, forceDialect) => {
+    // forceDialect：名字判错时用 400 报错反向纠一次（见下方 dialectFallback）
+    const needsNewParams = forceDialect === undefined ? needsNewParams0 : forceDialect;
+    const coreParams = {
       model: model,
       messages: [
         { role: 'system', content: sysPrompt },
         { role: 'user', content: JSON.stringify(safeList) },
       ],
-      temperature: 0.2,
-      max_tokens: tokens,
-    }));
+    };
+    if (needsNewParams) {
+      coreParams.max_completion_tokens = tokens;   // 推理模型：新参数名 + 不带 temperature
+    } else {
+      coreParams.temperature = 0.2;
+      coreParams.max_tokens = tokens;              // 普通模型：0.22 原样
+    }
+    const payload = JSON.stringify(Object.assign({}, eb || {}, coreParams));
     let rr = await httpRequest(url, 'POST', headers, payload, 180000);
-    for (let attempt = 0; attempt < 2 &&
+    // 第十轮（用户实测：中转站偶发 502 导致整批失败）：5xx/429 退避从「最多 2 次」提到 4 次，
+    // 且 5xx 用更长的间隔（1.5s / 3s / 5s / 8s）——第三方中转向上游请求偶发失败很常见，
+    // 抖动几秒就恢复；以前 3 次全撞上就判死亡，用户看到「全部失败」但其实是服务端打嗝。
+    // 429 仍优先尊重 Retry-After。只在 5xx/429 重试，400/401/404 这类配置错不浪费时间。
+    for (let attempt = 0; attempt < 4 &&
       (rr.status === 429 || rr.status === 502 || rr.status === 503 || rr.status === 504); attempt++) {
       const ra = Number((rr.headers && (rr.headers['retry-after'] || rr.headers['Retry-After'])) || 0);
-      await delay(ra > 0 ? Math.min(ra * 1000, 15000) : 1200 * (attempt + 1));
+      const backoff = rr.status === 429 ? 1500 * (attempt + 1) : [1500, 3000, 5000, 8000][attempt] || 8000;
+      await delay(ra > 0 ? Math.min(ra * 1000, 15000) : backoff);
       rr = await httpRequest(url, 'POST', headers, payload, 180000);
     }
     return rr;
   };
 
   let r = await postChat(outTokens);
+  // 第九轮（用户要求）：模型名「按前缀规律」判定万一判错（如将来的 gpt-7 又改回认 max_tokens），
+  // 不靠改名单补救，而用**服务端真实报错反向纠一次**：只要 400/422 明确说「参数不被支持」或
+  // 「必须换成另一个参数名」，就换另一套参数方言重发一次。只重发一次，不动任何配置、不写盘。
+  // 判据只认「参数方言」类报错，不碰密钥/余额/窗口/用户自填字段（那些重发也没意义）。
+  if (r.status === 400 || r.status === 422) {
+    const kd = classifyHttp400(r.body);
+    const dialectMismatch = kd.coreParam
+      && /not support|unsupport|not allow|unknown.*param|use .{0,40}instead|instead of/i.test(String(r.body || ''));
+    if (dialectMismatch) {
+      const flipped = !needsNewParams0;
+      r = await postChat(outTokens, flipped);
+    }
+  }
   // 只在「成功响应 + 空正文 + finish_reason=length」时加预算重发一次。
   // 结构化 JSON 输出被截断时不能续写拼接（会漂移 / 重开键），只能整批丢弃重发。
   // 非 length 的空正文（模型真没吐东西 / 审核）保持旧行为，不重试。
@@ -1478,21 +1675,35 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   }
 
   if (r.status < 200 || r.status >= 300) {
-    // 上下文超限的 400：从报错里学真实窗口并写进 probeContext 缓存（带 5 分钟有效期），
-    // 下一个批次/重试立刻按学到的值估，不用反复撞同一堵墙。学不到就原样抛出。
-    // minCtx 传「系统提示词 + 最小条目都放得下」的下限：减半低于它就连单条都发不出。
-    if (r.status === 400) {
-      // F-023-04：配了自定义字段时，若报错体是「字段/参数不被接受」，不走窗口学习 ——
-      // 那类 400 与模型窗口无关，让 learnCtxFrom400 学到会把好窗口砍半。
-      // 没配 eb 时这条判据恒不触发，0.22 行为不变。
-      if (!(eb && isExtraBodyReject(r.body))) {
-        const learned = learnCtxFrom400(base, model, r.body, Math.ceil(sysPrompt.length / 1.2) + 640);
-        if (learned > 0) throw new Error('HTTP 400 ' + r.body.slice(0, 160) + ' [上下文窗口=' + learned + '，下批按此估算]');
-      }
+    // 第五轮终审根治：400 分类一次，结论编码进抛错串（[K=XX]），诊断直接读标记 ——
+    // 前四轮分叉的根因是 core 用完整 body 分类、诊断却对 slice(0,200) 截断串重新分类，
+    // 长 body 尾部有窗口/温度线索时两处结论不同。现在只算一次、随错传递，结构上不可能分叉。
+    // 第六轮 P1：422（unprocessable entity，常是 body 字段/格式问题）也和 400 一样是 body 类错误，
+    // 必须同一条分类链 —— 否则诊断的 422 分支硬编码"清空"而 core 没后缀，两处打架。
+    const k400 = (r.status === 400 || r.status === 422) ? classifyHttp400(r.body) : null;
+    const kTag = k400 ? '[K=' + k400.kind + ']' : '';
+    // 是否「用户 eb 字段被拒」——只有这一类才提示清空。密钥/余额/核心参数/真窗口都不提。
+    const fieldReject = !!(eb && k400 && k400.fieldReject);
+    // 第七轮 P2-1：body 是服务端回显、用户字段值可能带进来，里面若含同形 [K=N] 会让
+    // 诊断读到假标记、把真 F 类压成 N 类。分类仍用完整原文，只有「拼给用户/诊断」的
+    // 那份去掉同形标记；core 自己产的 kTag 保持原样追加在末尾。
+    const safeBody = String(r.body == null ? '' : r.body).replace(/\s*\[K=(?:KEY|BILL|C|W|F|N)\]/g, '');
+    // 上下文超限的 400：从报错里学真实窗口并写进 probeContext 缓存（带 5 分钟有效期）。
+    // 第八轮 A-1：**学窗口的唯一判据就是 kind==='W'**，不再自己看字段名。
+    // 之前这里判「非 fieldReject 且非 coreParam 就学」，而 learnCtxFrom400 内部只认
+    // context size/length/window/n_ctx 这些**字段名** —— 于是 "invalid request: context_length=8192"
+    // 这种「点名字段但不含值超限语义」的串会出现：classify 判 N（诊断让查模型名/地址），
+    // 学窗口却把缓存窗口按报错里的数字砍小并写「[上下文窗口=8192]」，同一个 toast 两个相反结论。
+    // 现在只有 classify 认为是真窗口超限（W）才学；字段名被拒（F）与未分类（N）一律不学。
+    if (k400 && k400.kind === 'W') {
+      const learned = learnCtxFrom400(base, model, r.body, Math.ceil(sysPrompt.length / 1.2) + 640);
+      if (learned > 0) throw new Error('HTTP 400 ' + safeBody.slice(0, 160) + ' ' + kTag + ' [上下文窗口=' + learned + '，下批按此估算]');
     }
-    // F-023-04b：配了额外请求参数时，400 报错直接给排查指引（反向审计 P2-4）
-    throw new Error('HTTP ' + r.status + ' ' + r.body.slice(0, 200)
-      + (eb ? ' [若刚填过「关思考 / 额外请求参数」，先清空该框重试]' : ''));
+    // 第九轮：错误体截断长度分两档 —— 已分类（有 [K=]）时 200 字够诊断；
+    // 未分类（N）时用户只能靠原文去搜/问客服，截到 460 字（sticky 通知可容纳）。
+    const bodyCap = (k400 && k400.kind !== 'N') ? 200 : 460;
+    throw new Error('HTTP ' + r.status + ' ' + safeBody.slice(0, bodyCap) + (kTag ? ' ' + kTag : '')
+      + (fieldReject ? ' [若刚填过「关思考 / 额外请求参数」，先清空该框重试]' : ''));
   }
 
   const got = readChatCompletion(JSON.parse(r.body));
@@ -1509,7 +1720,65 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   // 永久封杀。这里把被拒收的原串记下来，上层据此走「暂态失败」而不是「不可译」。
   const rejects = new Set();
   const markReject = (src) => { rejects.add(String(src)); return String(src); };
-  const withRejects = (list) => { try { list._rejects = rejects; } catch (e) { /* ignore */ } return list; };
+  // ⚠ 与 rejects 严格区分（用户 2026-12-08 22:34 真机反馈「Steam 一直被送去翻译」）：
+  //   rejects = 输出**不合规**（占位符丢了/伪标签坏了/BBCode 坏了）→ 值得重试
+  //   noops   = **无需翻译**（模型原样返回且判定为专名/标识符/已是中文）→ 不该重试
+  // 以前两类都塞进 rejects，上层统一按「暂态失败」累加计数：`<i1>Steam</i1>` 每上一次屏
+  // 就白烧一次模型调用，要累到 MAX_TRY+1 才停，页面一重渲染又从 1 开始 —— 日志里
+  // 每 2 秒一条 `untranslatable` 就是这么刷出来的。
+  const noops = new Set();
+  // F-023-03（2026-12-09 审计）：noop 与 reject 必须互斥，且 **noop 优先**。
+  // 实测 `<i1><i2>{{3}}<i4></i4></i2><i5>B0llen</i1>`（作者名 + 占位符）会同时进两个集合：
+  // finishOne 的伪标签/占位符校验先 markReject，批量数组路径随后看它是 echo 又 markNoop。
+  // DOM 层判的是 `if (isNoop && !rejected)` —— rejected 为真就把 noop 结论吞掉，
+  // 这条又回到「累加失败计数 → 重试到上限 → 永久英文」，正是 0.23 想修的那条路。
+  // 语义上也不该并存：reject = 模型给了译文但格式不合规；echo = 模型压根没给译文，
+  // 原文里占位符一个不少，就不存在「占位符丢了」。
+  const markNoop = (src) => { const s = String(src); rejects.delete(s); noops.add(s); return s; };
+  /** 「模型原样返回了这一条，而这条本来就无需翻译」的**唯一判据**。
+   *  单条兜底路径与批量数组路径共用（以前只有单条那路有，批量那路 echo 既不标
+   *  noop 也不标 reject → DOM 层当「没成功也没失败」，每屏重送一次）。
+   *  判据：源文已是中文 / 太短 / 无小写开头单词的短串（专名 NightSky 2.0.4、`<i1>Steam</i1>`、
+   *  SSEEdit、B.O.B. 这类，真句子一定有 the/is/your 这种小写词）/ 纯标识符 / 纯符号。
+   *  ⚠ 不许拿它做**送翻前**的拦截：缓存里「2-3 词无小写词首」的短名实测 112 条全有
+   *  正确译文（`A64 Punk Top Punk Style`→`A64 朋克上衣朋克风`），前置拦会全废。 */
+  const isNoopEcho = (src) => {
+    const t = String(src == null ? '' : src).trim();
+    if (!t) return true;
+    if (/[\u4e00-\u9fff]/.test(t)) return true;      // 已经是中文
+    if (t.length < 4) return true;                   // 太短：VVS / ID：
+    // 剥掉伪标签与占位符再看形态。`<i1><i2>{{3}}<i4></i4></i2><i5>B0llen</i1>`
+    // 剥完是 `B0llen`（一个作者名，不该送）；`<i1>Steam</i1>` 剥完是 `Steam`。
+    // 不剥的话「标签 + 名字」会被当成多词短语，判据就分不清它和真的多词短语。
+    const bare = t
+      .replace(/<\/?i\d+>/g, ' ')
+      .replace(/\{\{\d+\}\}/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!bare) return true;                          // 纯标签 / 纯占位符
+    if (/^[A-Za-z0-9_.\-\/:{}+%]+$/.test(bare)) return true;   // 纯 token：专名/文件名/版本号
+    if (/^[\W_]+$/.test(bare)) return true;                    // 纯符号
+    const words = bare.split(/\s+/).filter(Boolean);
+    if (words.some((w) => /^[a-z]/.test(w))) return false;     // 有以小写开头的词 = 真句子
+    if (words.length > 3) return false;
+    // R3 收窄（F-023-02，2026-12-09 审计）：
+    // 旧写法 `!hasLowerWord && words.length <= 3` 把「≤3 个首字母大写的词」全当专名。
+    // 语料实测（local-docs/audit-corpus 24286 条）：filenames.title 命中 5551 条里
+    // 5547 条是这条放的，modnames 275 条里 273 条是这条放的 —— 里面大量是能翻的
+    // 普通短语（`Mod Configuration Menu` / `Wolf Companion Remastered` /
+    // `Rainbow Starfruit` / `Way's More Hairstyles`）。模型一旦 echo 一次，
+    // 就会被写进缓存**永久固化成英文**，之后清缓存前都不会再翻。
+    // 收窄判据：短句里含 ≥2 个「首字母大写 + 后面是正常拼写」的词 → 是可翻短语。
+    // 单 token 已被上面的纯 token 分支兜住，`Steam` / `VVS` / `EveRedux` 不受影响；
+    // `CrimsonRoute 9.2.0`（1 个形态词 + 版本号）仍判 noop，保持不重试。
+    const plainWords = words.filter((w) => /^[A-Z][A-Za-z']{2,}$/.test(w)).length;
+    return plainWords < 2;
+  };
+  const withRejects = (list) => {
+    try { list._rejects = rejects; } catch (e) { /* ignore */ }
+    try { list._noop = noops; } catch (e) { /* ignore */ }
+    return list;
+  };
 
   function finishOne(s, src) {
     if (mode === 'mod') {
@@ -1826,6 +2095,10 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
         for (const k of box.map.keys()) if (raw.indexOf(k) === -1) return markReject(texts[i]);
       }
       const done = restorePaths(finishOne(raw, texts[i]), box);
+      // 模型原样返回 + 这条本来就无需翻译（专名/标识符/已是中文）→ 标 noop。
+      // 以前批量数组路径完全没有这一步：echo 既不进 _rejects 也不进 _noop，DOM 层
+      // 既不算成功也不记失败，于是每次重渲染都重新入队重送（Steam 那条就是这么刷的）。
+      if (String(done) === String(texts[i]) && isNoopEcho(texts[i])) return markNoop(texts[i]);
       // 模型会重新编号甚至臆造占位符（实测：URL 掩码是 {{P1}}，模型回成 {{P2}} 还多造
       // 一个 {{P1}}；另有 "Released under" 被译成 "以{{license}}许可发布"）。上面的 box
       // 校验只看「原占位符在不在」，防不住这种。还原后残留的字面量会直接显示给用户，
@@ -1963,15 +2236,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     const bare = raw.replace(/^\[([^\[\]]{1,200})\]$/, '$1').trim();
     const srcBare = src.trim().replace(/^\[([^\[\]]{1,200})\]$/, '$1').trim();
     if (bare === srcBare) {
-      const t = src.trim();
-      const words = t.split(/\s+/).filter(Boolean);
-      const hasLowerWord = words.some((w) => /^[a-z]/.test(w));
-      const noop = /[\u4e00-\u9fff]/.test(src)
-        || t.length < 4
-        || (!hasLowerWord && words.length <= 3)
-        || /^[A-Za-z0-9_.\-\/:{}+%]+$/.test(t)
-        || /^[\W_]+$/.test(t);
-      if (noop) return withRejects([src]);
+      // 判据抽成 isNoopEcho，与批量数组路径共用同一份（两处各写一套必然漂）
+      if (isNoopEcho(src)) return withRejects([markNoop(src)]);
     }
   }
 
@@ -2447,6 +2713,8 @@ async function repairCrossGroupClash(cfg, texts, results, mode) {
 
 async function translateBatch(cfg, cache, texts, mode, splitKey) {
   const rejects = new Set();
+  // 与 rejects 分开：无需翻译（专名/标识符/纯符号）不该被当输出不合规去重试
+  const noops = new Set();
   const budget = Math.max(400, cfg.batchCharBudget || 2400);
   const groups = splitIndexed(texts, budget, 1, 0, splitKey);
   const res = new Array(texts.length).fill(null);
@@ -2475,6 +2743,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
             // 计 2 次失败后置 -1 永久放弃；而真实原因是格式问题，本来可以换切分重试。
             // （注：`res._rejects` 本身一直有挂，1872 无条件执行；丢的是**单条那一份**。）
             if (single && single._rejects) for (const rr of single._rejects) rejects.add(rr);
+            if (single && single._noop) for (const rr of single._noop) noops.add(rr);
             r = single[0];
           } catch (e) {
             // 公共 LibreTranslate 是隐私暗通道（文本逐条发往第三方服务器）：
@@ -2508,6 +2777,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
     }
     try {
       if (out && out._rejects) for (const r of out._rejects) rejects.add(r);
+      if (out && out._noop) for (const r of out._noop) noops.add(r);
       for (let k = 0; k < chunk.length; k++) res[g[k]] = out[k];
       await retryEchoed(cfg, chunk, out, res, g, mode);
       // 模型少返条目（max_tokens 截断后 salvage 的尾巴，或干脆漏译——实测 37 条
@@ -2556,6 +2826,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
   };
   for (const g of groups) await run(g);
   try { res._rejects = rejects; } catch (e) { /* ignore */ }
+  try { res._noop = noops; } catch (e) { /* ignore */ }
   // 失败原因带给调用方（DOM 层日志的 `err:` 读的就是这个字段）。
   // 以前 translateBatch 从不设 __err，DOM 日志里只有 nullN 没有原因。
   try { res.__err = batchErr; } catch (e) { /* ignore */ }
@@ -2567,6 +2838,8 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
 
 async function translateConcurrently(cfg, cache, texts, concurrency, onProgress, mode, onItem, onGroup, splitKey, onGroupDone, onCorrection) {
   const rejects = new Set();
+  // 无需翻译（专名/标识符）另记一份：DOM 层据此写进缓存、不再重送（Steam 反复送就是缺这个）
+  const noops = new Set();
   const lanes = Math.max(1, Math.min(10, concurrency || 5));
   // 按字符预算切块（不再固定每批 20 条）：20 条长文一批输出会爆 max_tokens 被截断，
   // JSON 解析失败整批作废 → 逐条慢速重试 → 页面长期半翻译。
@@ -2618,6 +2891,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
     try {
       const out = await llmTranslate(cfg, chunk, mode);
       if (out && out._rejects) for (const r of out._rejects) rejects.add(r);
+      if (out && out._noop) for (const r of out._noop) noops.add(r);
       if (!out || out.length !== chunk.length) throw new Error('batch shape ' + (out ? out.length : 'null') + '/' + chunk.length);
       for (let k = 0; k < chunk.length; k++) results[g[k]] = out[k];
       const fixed = await retryEchoed(cfg, chunk, out, results, g, mode);
@@ -2743,7 +3017,152 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
   // retried 只记「真被换掉」的条数（照抄不计）。挂出来给验收方核对口径用。
   try { results.__retried = retried; } catch (e) { /* ignore */ }
   try { results._rejects = rejects; } catch (e) { /* ignore */ }
+  try { results._noop = noops; } catch (e) { /* ignore */ }
   return results;
+}
+
+/** 把 core 记下的真实错因翻成中文诊断（第四轮终审：从 index.js 搬来，与 classifyHttp400 同源）。
+ *  400 的「核心参数被拒 / 真窗口超限 / 用户字段被拒」三类直接取 classifyHttp400 的结论 ——
+ *  和 core 抛错时的清空后缀用同一判据，从根上消除两处正则分叉（前四轮反复踩的坑）。
+ *  自包含（只调同文件的 classifyHttp400，沙箱抽函数时注入同名依赖即可）。 */
+function apiErrHint(err) {
+  let s = String(err == null ? '' : err);
+  if (!s) return '';
+  // ① 白名单：只留明确是「接口/网络/模型没出东西」的错；empty single / 格式拒收不报。
+  const apiError = /\bHTTP\s+\d{3}\b|timeout|timed?\s*out|\bECONN(REFUSED|RESET)\b|\bENOTFOUND\b|\bEAI_AGAIN\b|socket hang up|\bCERT\b|SSL|EPROXY|proxy|bad url|模型返回为空|batch shape|model .{0,20}(not found|does not exist|not exist)|unknown model|模型.{0,8}(不存在|没找到)|insufficient_quota|credit_balance_exhausted|billing_hard_limit|spend_limit|usage_limit|insufficient balance|余额不足|额度/i;
+  if (!apiError.test(s)) return '';
+  // ② 脱敏：URL userinfo / 查询 key / 各家密钥前缀 / Bearer token / path 段密钥。
+  //    字符类里不放落单右花括号 —— 沙箱 extractFn 按花括号配平抽函数会截断。
+  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]*@/gi, '$1***@');
+  s = s.replace(/([?&](?:key|api_key|apikey|token|access_token)=)[^\s&"']+/gi, '$1***');
+  s = s.replace(/\b(sk-|gsk_|glpat-|AKIA|AIza)[A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-][A-Za-z0-9_-]+/g, '$1***');
+  s = s.replace(/(\bBearer\s+)[^\s,;"']+/gi, '$1***');
+  s = s.replace(/(\/[a-z0-9._-]*\/(?:key|token|secret)\/)[^\s/?#"']+/gi, '$1***');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  // ③ 人话诊断。顺序：余额 → 密钥 → 400 分类 → 其它状态码。
+  let diag = '';
+  // 是否真识别出原因（与「有没有写兜底话术」区分开，供末尾决定原文留多长）
+  let identified = false;
+  // 第六轮 P1：422 与 400 同为 body 类错误，都走同一条分类链（core 对两者都带 [K=XX]）。
+  const isBodyError = /\bHTTP\s+(?:400|422)\b/i.test(s);
+  // 第五轮终审根治：优先读 core 编码进错误串的 [K=XX] 结论（core 用完整 body 算的），
+  // 不对 slice(0,200) 截断串重新分类 —— 长 body 尾部线索被截掉时重分类会得出相反结论。
+  // 没标记（学习窗口抛的串 / 旧串）才 fallback 到现串重分类。
+  // 第七轮 P2-1：取**最后一个**标记（core 自产的标记追加在 body 之后）。body 回显若含
+  // 同形 [K=N]，第一个匹配会是假的，把真 F 类压成 N 类；core 侧也已把回显里的同形串剔除，
+  // 这里再取末位做双保险。
+  const kmAll = s.match(/\[K=(KEY|BILL|C|W|F|N)\]/g);
+  const km = kmAll && kmAll.length ? kmAll[kmAll.length - 1].match(/\[K=(KEY|BILL|C|W|F|N)\]/) : null;
+  const kind = km ? km[1] : null;
+  const k = isBodyError ? (km
+    ? { key: kind === 'KEY', billing: kind === 'BILL', coreParam: kind === 'C', contextOver: kind === 'W', fieldReject: kind === 'F' }
+    : classifyHttp400(s)) : { key: false, billing: false, coreParam: false, contextOver: false, fieldReject: false };
+  // ③b 第九轮：先判「被拒的是不是用户填的那段指令」。
+  //   用户 2026-12-08 21:17 的要求：弹窗要能说清「到底是哪里有问题」，尤其要能识别是
+  //   关思考指令的问题、并建议清空。此前 `thinking is not supported when temperature is set`
+  //   这种**指令与模型冲突**被归到 coreParam 分支，弹出「与关思考无关、换模型」——**说反了**。
+  //   判据：报错里点名关思考/推理相关字段名，或措辞里明确带「你提交的属性/参数」。
+  const userFieldReject = isBodyError && (
+    /\bthinking\b|reasoning|enable_thinking|thinking_?[Cc]onfig|thinking_?[Bb]udget|reasoning_?effort|extra_body|extra body/i.test(s)
+    || /additional propert|extra[_ ]?body|not support.{0,16}when.{0,24}(set|enabled|specified)|cannot be (enabled|used) when/i.test(s)
+  ) && !/max_completion_tokens?|^\W*max_tokens/i.test(s.slice(0, 40));
+  if (/\b(organization|project|account)?_?usage_limit_exceeded\b/i.test(s) && !/credit_balance_exhausted|insufficient_quota/i.test(s)) {
+    diag = '用量达到上限，多半是周期性额度，等下个周期会自动恢复；也可能需要在服务商后台申请提高上限。这不是本地设置问题。';
+    identified = true;
+  } else if (k.billing || /insufficient_quota|credit_balance_exhausted|billing_hard_limit|spend_limit_exceeded|no remaining credit|insufficient balance|account balance is not enough|余额不足|额度.{0,6}(用完|不足|耗尽)/i.test(s)) {
+    diag = '账户余额或额度不足，不是设置问题——重试也不会恢复。请到服务商账单页充值或提高额度，之后再试；本地模型不需要账户余额。';
+    identified = true;
+  } else if ((isBodyError && k.key) || /invalid api key|incorrect api key|authentication/i.test(s)) {
+    diag = '密钥（API Key）没通过验证。本地模型一般不用填密钥（填了就清空）；云端检查密钥是否复制完整、有没有过期。';
+    identified = true;
+  } else if (userFieldReject) {
+    // ★ 必须早于 coreParam：否则「thinking 与 temperature 冲突」会被当成扩展参数问题而说反。
+    // 这里只谈用户的指令段（清空/改值/去掉），绝不说「换模型」——那条是给参数方言不兼容用的。
+    const badValue = /invalid value|not one of|expected one of|must be one of|取值范围|不合法|无效|got\s/i.test(s);
+    diag = badValue
+      ? '你填的「关思考 / 额外请求参数」里有取值不被接受（报错点名了具体字段和允许的值）。按原始报错把那个值改对，或直接清空这个框重试——清空后扩展仍能正常翻译，只是模型可能不关思考、速度慢一些。'
+      : '你填的「关思考 / 额外请求参数」被这个模型拒绝了（报错点名了具体字段，或说明它不能和别的参数同时用）。按原始报错改掉那一项，或直接清空这个框重试；清空后翻译功能不受影响，只是关思考失效、可能变慢。';
+  } else if (isBodyError && k.coreParam) {
+    // 扩展自己发的核心参数（max_tokens/max_completion_tokens/temperature）被拒 —— 与用户的
+    // 关思考指令无关，别让用户改那段配置；不同措辞细分「推理模型换模型」与「网关部署名不符」。
+    // 报错常写 "max_tokens is not supported, use max_completion_tokens instead" —— 此时被拒的是
+    // max_tokens（后半句只是建议），要看「被拒对象」而非「串里出现谁」：max_tokens 紧跟 not support
+    // 走推理模型文案；只有 max_completion_tokens 自己被拒才走网关部署名文案。
+    const newParamRejected = /max_completion_tokens.{0,40}(?:not support|unsupport|not allow|invalid|unknown|unrecogniz)/i.test(s)
+      && !/max_tokens.{0,40}not support/i.test(s);
+    if (newParamRejected) {
+      diag = '接口不认本扩展按模型名发的新参数（多见于网关部署名与模型名不符、或兼容层没透传），与「关思考指令」无关，那段配置不用动。换一个兼容的模型或部署名再试。';
+    identified = true;
+    } else {
+      diag = '这个模型不接受本扩展必需的输出参数（多见于 OpenAI 的 o 系、GPT-5/6 等较新的推理模型），暂时没法用它翻译。这和「关思考指令」无关——加不加、改不改那段代码都一样，不用再动它；换一个兼容的模型即可。';
+    identified = true;
+    }
+  } else if (isBodyError && k.contextOver) {
+    diag = '这次的内容超出模型上下文窗口。本地模型在 LM Studio 里把 Context Length 调大；或把「每批条数」调小再试。';
+    identified = true;
+  } else if (isBodyError && k.fieldReject) {
+    // 第六轮 P1：422 也走这条（与 400 同一判据），只有 F 类才提清空，与 core 后缀一致。
+    diag = '模型拒绝了这个请求，多半是接口不认请求里的某个参数。如果刚填过「关思考 / 额外请求参数」，把那个框清空再试。';
+    identified = true;
+  } else if (isBodyError && /content[_ ]?filter|safety system|flagged|moderation|rejected by.{0,16}(safety|policy)|内容.{0,8}(违规|被拒|过滤)/i.test(s)) {
+    // 第九轮：内容被安全策略拦下 —— 与配置无关，别让用户去查模型名/地址。
+    diag = '模型的安全策略拒绝了这批内容（不是配置问题，也不是关思考指令的问题）。重试同一批通常还是会被拒；可以跳过这几个模组名，或换一个没有强内容过滤的模型。';
+    identified = true;
+  } else if (isBodyError && /parse the json|could not parse|invalid json|malformed|json body|json.{0,10}(格式|解析)|invalid_request_error.{0,40}json/i.test(s)) {
+    // 第九轮：请求体本身不合法（多为自填参数写坏 JSON，或网关改写）。
+    diag = '请求体不是合法 JSON，多半是「关思考 / 额外请求参数」那个框里的内容写坏了（少引号、多逗号、用了中文标点）。清空那个框重试，或按原始报错检查这段内容。';
+    identified = true;
+  } else if (isBodyError) {
+    // 第五轮 P1-2：未分类 400 绝不能说"清空"（core 没给清空后缀，诊断再说就打架）。
+    // 第九轮：认不出原因时要说实话——不瞎指方向，把空间留给原始报错（用户要拿去搜/找客服）。
+    diag = '看不出具体原因，把原始报错复制去搜索或问客服最快。';
+  } else if (/\bHTTP\s+401\b|\bHTTP\s+403\b/i.test(s) || k.key || /invalid api key|unauthorized|authentication/i.test(s)) {
+    diag = '密钥（API Key）没通过验证。本地模型一般不用填密钥（填了就清空）；云端请检查密钥是否复制完整、有没有过期、额度是不是用完了。';
+    identified = true;
+  } else if (/\bHTTP\s+404\b/i.test(s) || /model .{0,20}(not found|does not exist|not exist)|unknown model|模型.{0,8}(不存在|没找到)/i.test(s)) {
+    diag = '找不到这个模型，多半是「模型名」填错了。点设置页的「测试连接」：多数接口会列出能用的模型名，照着改即可；若只报「拿不到模型列表」，就去服务商后台查它给的模型名。';
+    identified = true;
+  } else if (/\bHTTP\s+408\b|timed?\s*out/i.test(s)) {
+    diag = '请求超时了。本地大模型第一次加载要几十秒，加载完再试；云端检查网络或代理。';
+    identified = true;
+  } else if (/\bHTTP\s+409\b/i.test(s)) {
+    diag = '请求冲突（HTTP 409），重试一次；一直这样看服务端日志。';
+    identified = true;
+  } else if (/\bHTTP\s+429\b/i.test(s) || /too many requests|rate limit/i.test(s)) {
+    diag = '请求太频繁被限流了，等一会儿再试；也可以在设置里把并发数调小。';
+    identified = true;
+  } else if (/\bHTTP\s+5\d\d\b/i.test(s)) {
+    diag = '模型服务端出错，稍后重试；一直这样是服务端的问题，不是这里设置错了。';
+    identified = true;
+  } else if (/timeout/i.test(s)) {
+    diag = '等模型回复超时了。本地大模型第一次加载要几十秒，加载完再试；云端检查网络或代理。';
+    identified = true;
+  } else if (/\bCERT\b|SSL|EPROXY|proxy/i.test(s)) {
+    diag = '连接加密或代理出错。检查系统代理设置、证书是否正常；云端接口别走不通的代理。';
+    identified = true;
+  } else if (/ECONNRESET|socket hang up/i.test(s)) {
+    diag = '连接被中断了，重试一次；一直这样检查网络或换一个接口地址。';
+    identified = true;
+  } else if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|bad url/i.test(s)) {
+    diag = '接口网址连不上——多半是「接口地址」填错了或服务没启动。检查地址末尾有没有 /v1、有没有多余空格；本地 LM Studio 要点 Start Server。';
+    identified = true;
+  } else if (/模型返回为空/.test(s)) {
+    diag = '模型这次没吐出内容，重试一次；老是这样就换个模型。';
+    identified = true;
+  } else if (/batch shape/i.test(s)) {
+    diag = '模型返回的条数和请求对不上，重试一次；一直这样就换个模型。';
+    identified = true;
+  }
+  // ⑤ 展示前剔除内部 [K=XX] 标记（那是 core→诊断传递分类结论用的，不该给用户看）。
+  s = s.replace(/\s*\[K=(?:KEY|BILL|C|W|F|N)\]/g, '');
+  // 第九轮：认不出具体原因时，原文截长一点（用户要拿去搜索/找客服），人话诊断收短；
+  // 认出原因时保持原来的紧凑长度（sticky 通知里不刷屏）。
+  // 注意：判「是否认出原因」不能看 diag 是否为空 —— 未分类分支也会写一句「看不出具体原因」，
+  // 那是**兜底话术**，此时恰恰最需要把原文多留一些。故单独记一个 identified 标记。
+  const limit = identified ? 200 : 360;
+  const raw = s.slice(0, identified ? 90 : 220);
+  return ('；' + (diag || '接口报错：') + '（原始：' + raw + '）').slice(0, limit);
 }
 
 module.exports = {
@@ -2769,6 +3188,9 @@ module.exports = {
   endpointProfileOf,
   extraBodyFields,
   isExtraBodyReject,
+  classifyHttp400,
+  apiErrHint,
+  reasoningModelNeedsNewParams,
   estInputTokens,
   learnCtxFrom400,
   _ctxCache: () => ctxCache,

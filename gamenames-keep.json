@@ -15,7 +15,6 @@
  "ModEngine2",
  "Mod Engine 2",
  "Fluffy Mod Manager",
- "Fluffy",
  "Frosty Mod Manager",
  "Frosty Tool Suite",
  "UltraPlus Manager",
@@ -149,7 +148,6 @@
  "QMods",
  "SMLHelper",
  "MBINCompiler",
- "Seamless Co-op",
  "Yapped",
  "Script Hook V",
  "OpenIV",
@@ -186,9 +184,7 @@
  "ALOT",
  "LethalLib",
  "OpenMod",
- "Carbon",
  "Magik",
- "Schema",
  "Blockhead",
  "Mikado",
  "Jubilee",
@@ -498,5 +494,6 @@
  "Skyrim.ini",
  "SkyrimPrefs.ini",
  "Fallout4.ini",
- "Fallout4Prefs.ini"
+ "Fallout4Prefs.ini",
+ "PalSchema"
 ]

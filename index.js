@@ -6,6 +6,9 @@ const core = require('./translate-core');
 // 0.18：出口判据（工具词丢失检测）。解构到模块级，函数体内用 typeof 防御式调用 ——
 // 沙箱抽取 downloadTargetOf 时只需在 deps 里注入同名函数即可测试，不依赖 core 对象。
 const { lostToolTerms } = core;
+// 第四轮终审根治：apiErrHint 搬到 core，与 classifyHttp400 / 清空后缀共用同一判据。
+// 沙箱抽函数时注入同名依赖即可测试，不依赖 core 对象。
+const apiErrHint = core.apiErrHint;
 const domTranslator = require('./dom-translator');
 const localePack = require('./locale-pack');
 
@@ -304,6 +307,10 @@ let runtimeTerms = null; // 游戏名对照表（运行时，绝不写回 config
 let domStarted = false;  // DOM 层是否已启动（它是一次性注入的，启停不对称）
 let startDomRef = null;  // 由 main() 赋值的启动函数，供设置页「打开实时翻译」时补启
 let domKickRef = null;   // DOM 层的 kick：手动翻译时立刻解除「模型挂机暂停」，不等 2 分钟探活
+// DOM 层的 revertByMap：清空浏览页缓存前把屏幕上已写成中文的节点还原成英文。
+// 不接这一下，「清空」只删 JSON、屏幕不动，而且重扫时中文被判 has-cjk 跳过、永不重翻
+// —— 用户点了按钮看到「还是那条错的」，以为没生效（2026-12-09 实测）。
+let domRevertRef = null;
 // pruneDomCacheNames 的有界重试计数（启动竞态下状态树还没就绪时用）。
 // 必须在这里声明：以前只写了 `domCachePruneTries++` / `= 0`（非严格模式下那是隐式全局），
 // 于是「第一次就读」的启动竞态路径抛 ReferenceError，被 startDomRef 的 catch 吞成一条 warn，
@@ -757,6 +764,43 @@ function wordFixTerms() {
     if (seen.has(k)) continue;      // Roach / roach 只留一条：fuzzy 是 gi 匹配，大小写都能中
     seen.add(k);
     out.push({ en, zh: WORD_FIXES[en], fuzzy: true, modOnly: WORD_FIX_MOD_ONLY.has(k) });
+  }
+  return out;
+}
+
+/** F-023-28（2026-12-09 真机驱动）：用户自定义术语里，哪些「太宽泛、不该参与遮罩」。
+ *
+ *  真机实录：用户填了 `Blood => 血迹`（17 条通用游戏词之一）。于是
+ *    `Luminous Blood Edge` → `Luminous 『血迹』 Edge`
+ *  —— 整串被切成「英文 + 中文 + 英文」，模型只处理被遮住的那段，`Luminous` / `Edge`
+ *  原样留英文，屏幕上就是 `Luminous 血迹 Edge`。旧词库时代遮成 `『血迹之刃』`，
+ *  得到的是 `Luminous 血迹之刃`。**两种半中半英都是这一条术语造成的。**
+ *
+ *  判据（四条同时满足才跳过遮罩）：
+ *    ① 单个 token（无空格）—— 短语遮罩有价值，不跳；
+ *    ② 纯字母（允许连字符/撇号），排除带数字的型号名；
+ *    ③ 在 en-freq 常用词表里 —— 这词模型本来就会翻，遮它只会把句子打碎；
+ *    ④ zh !== en —— `Asi => Asi` 那种「保持原文」的语义必须保留。
+ *  跳过只影响**遮罩**；配置里那几条纹丝不动，用户保存配置不会被改写。
+ *  @returns {string[]} 小写词表，交给 translate-core 的 maskSkip
+ */
+function broadMaskSkip(terms) {
+  const out = [];
+  if (typeof enFreqSet === 'undefined' || !enFreqSet || !enFreqSet.size) return out;
+  const seen = new Set();
+  for (const t of (terms || [])) {
+    const en = String((t && t.en) || '').trim();
+    const zh = String((t && t.zh) || '');
+    if (!en || !zh || zh === en) continue;
+    if (/\s/.test(en)) continue;
+    // 字符类里的撇号必须写成 \u0027：测试沙箱按花括号配平抽函数体，裸撇号会被当成
+    // 字符串起点，函数配平直接失败（本文件已踩过三次）。
+    if (!/^[A-Za-z][A-Za-z\u0027-]*$/.test(en)) continue;
+    const k = en.toLowerCase();
+    if (!enFreqSet.has(k)) continue;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(k);
   }
   return out;
 }
@@ -1257,13 +1301,51 @@ function modNameOk(raw, out) {
   //   判据与 isKnownBrand 保持一致（去 dlname: 前缀 + 小写 + keep 名单整串命中），
   //   keepNameSet 用 typeof 守卫，老沙箱没注入时退化为「不豁免」（= 旧行为）。
   const brandOf = (w) => {
-    let t = String(w == null ? '' : w).trim().toLowerCase();
-    if (t.indexOf('dlname:') === 0) t = t.slice(7).trim();
-    if (!t) return false;
+    const orig = String(w == null ? '' : w).trim().replace(/^dlname:/i, '').trim();
+    if (!orig) return false;
+    const t = orig.toLowerCase();
     if (typeof keepNameSet === 'undefined' || !keepNameSet) return false;
-    return keepNameSet.has(t);
+    if (keepNameSet.has(t)) return true;
+    // F-023-11（2026-12-09 审计，真机被拒样本驱动）：runs 正则要求 token ≥12 字符，
+    //   于是「品牌 + 连字符版本尾巴」刚好被顶过门槛：REFramework-12-（16）、
+    //   AIO-1999-3-1-b（15）。整串自然查不到 keep 名单，好译文被整条拒收 → 记 3 次 → 封 7 天。
+    //   实测 14 条真机被拒样本里 3 条折在这（REFramework / Crimson Wings / UE4SS Console）。
+    //   修法：按连字符/下划线/点逐段切，从长到短拿前缀回查名单 —— REFramework-12- 剥到
+    //   REFramework 就命中；拼错的 Il2CppInteropXXXX 剥不出任何登记名，照样拒。
+    const segs = t.split(/[-_.]+/).filter(Boolean);
+    for (let n = segs.length - 1; n >= 1; n--) {
+      const joined = segs.slice(0, n).join('');
+      if (keepNameSet.has(joined)) return true;
+      if (keepNameSet.has(segs.slice(0, n).join(' '))) return true;
+    }
+    // F-023-12：纯版本号不是「残留英文」。v1.8.9-1570-v1 去掉字母后只剩数字与分隔符，
+    //   它本来就是原文自带的版本，判残留等于把「工具名 + 版本号」这种正确译法整条废掉。
+    //   判据：以数字开头、且**不含连续两个字母**（允许 v1 这种单字母版本前缀，
+    //   但 mod2048 / il2cppinteropxxxx 这类真英文词仍有连续字母，照旧按残留处理）。
+    if (/^v?[0-9][0-9._\-a-z]*$/.test(t) && !/[a-z]{2,}/.test(t)) return true;
+    // F-023-13：短全大写缩写前缀（AIO / CNS / PPO 这类社区术语）+ 数字尾巴。
+    //   注意只认**全大写且 2-5 字母**的首段：小写混排的 Il2CppInteropXXXX 不受这条保护，
+    //   模型自己拼错的长串仍走 R4 拒收。
+    const headOrig = orig.split(/[-_.]/)[0] || '';
+    if (headOrig.length >= 2 && headOrig.length <= 5 && /^[A-Z]+$/.test(headOrig)) return true;
+    return false;
   };
-  if (runs.some((r) => src.indexOf(r) !== -1 && !brandOf(r))) return false; // R4
+  // F-023-14（2026-12-09 审计，本地模型 300 条实测）：作者名恰好 ≥12 字符时也被 R4 当残留。
+  //   实测被拒样本：CerysHjalmar one path → CerysHjalmar 单线路径、
+  //   Suertevision 的 Kitchen Rug Set 2 → Suertevision 厨房地毯套装2 —— 译文完全可用，
+  //   作者名原样保留是本项目的既定行为（作者名不翻），不该整条拒收再封 7 天。
+  //   判据（三条同时满足才算专名）：① token 里没有下划线/点（那是整串照抄的特征名，
+  //   NMCs_Texture_Pack_for_FO3 / MatchYourColors_Jesus_edition 这类照旧拒）；
+  //   ② 原文里以完整词出现（拼错的 Il2CppInteropXXXX 不算）；
+  //   ③ 译文至少有 3 个汉字（JohnnyGuitar NVSE 模组 只有 2 个汉字，那是凑数，照旧拒）。
+  const srcWordSet = new Set(String(src).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+  const zhCjkN = (String(zh).match(/[\u4e00-\u9fa5]/g) || []).length;
+  const properNoun = (r) => {
+    if (/[_.]/.test(r)) return false;
+    if (zhCjkN < 3) return false;
+    return srcWordSet.has(String(r).toLowerCase());
+  };
+  if (runs.some((r) => src.indexOf(r) !== -1 && !brandOf(r) && !properNoun(r))) return false; // R4
   // S1b（反向审计 2026-12-08）：R4 开了品牌口子后，「整串照抄 + 中文后缀」被一起放行了。
   //   `Thunderstore Mod Manager → Thunderstore Mod Manager管理器`（Manager 译过又重复）
   //   `Il2CppInterop → Il2CppInterop 加载器`（原文没有 loader，后缀是凭空加的）
@@ -1344,8 +1426,45 @@ function modNameOk(raw, out) {
   //   'Wobbly 模组管理器' 的 Wobbly、'缺失的Gwent卡牌…' 的 Gwent 拒
   //   （0.16.3 续 12：未登记品牌词照常算残留，出口是右键「这个名字保留英文」）。
   //   专名（连续大写）/版本号/词库保留词 residueWords 已经滤掉，这里只管剩下的。
+  //
+  // F-023-44（2026-12-09 05:4x~06:2x，0.23 全量审计实测）：**「≥1 个残留词就拒」误伤率过高**。
+  // 用生产同源词库跑现役名字缓存 274 条，21 条被判不合格（7.7%），逐条判读**没有一条是夹生漏翻**
+  // —— 全是「品牌/作者名保留」，那是正确做法：
+  //   Fluffy模组管理器 / Naik 耳环 V2 全合一 CNS / Minervha - 北川比基尼 / Wryh模组 /
+  //   XS 性感运动地图 Alpha 2 / Forger 2.10 工具 / REFramework-12-每夜版01215 /
+  //   Kaya 裸腿 / UE4SS 控制台置顶（UE4SS 带数字，`连续大写`豁免也不管它）
+  // 后果不是「显示错了」，是**这 21 条每次读缓存都被判 miss → 反复重译**（nameCacheOf 见
+  // cacheLooksDone=false 直接返回 null），既烧额度，又因为模型每次抽样不同而让名字抖。
+  //
+  // ★ 第一版修法（「残留词数 ≥3 才拒」）被测试打回，且打回得对：
+  //   `namefail-key-test` 组 B 的三条真实事故形态（`ModSkillSlotPages重制版 1.8` /
+  //   `GwentCardSwap重制版 1.3` / `ResponsiveMovement响应式 1.5`）**每条只有 1 个残留词**。
+  //   而 `healWorthy` 正是靠本函数单参判真值来决定「这行值不值得自愈」——放宽成 ≥3 之后
+  //   `healWorthy` 恒假 → 下载自愈通道对这 3 类名字彻底失效（15 条断言同时红）。
+  //   ⇒ 「1 个残留词」这个量本身分不出「作者名保留」和「半截标识符」，加阈值只会两头错。
+  //
+  // ★ 真正的分界：**残留词的形态**，不是数量。
+  //   - 品牌/作者名 = 人取的名字：`Fluffy` `Kaya` `Wryh` `Minervha` `Forger` `Naik`
+  //     —— 一个首字母大写的普通词，内部没有大小写转折。
+  //   - 半截标识符 = 模型收到的是一串拼起来的英文 ID，它原样留下了：`ModSkillSlotPages`
+  //     `GwentCardSwap` `ResponsiveMovement` `ModSettingsMenuFix`
+  //     —— **内部有小写→大写转折**（camelCase 肩）。人不会把名字起成 `FluffyMod` 这样
+  //     还指望它当品牌；能出现内部转折的，基本就是「本该拆词翻译却没拆」。
+  //   实测两批语料：现役缓存 274 条里 21 条品牌保留**全是无转折的单词**（`REFramework`
+  //   是 REF+ramework，大写→小写，不算）；测试里 4 条真事故**全是 camelCase 肩**。
+  //   ⇒ 判据：`camelCase 肩` 或 `≥3 个残留词（整名/半句照抄）` 才拒。
+  //   副作用（明确记录）：`ModOrganizer` 这类真·驼峰品牌会被判不合格 → 走一次有界的
+  //   词级自愈（3 次后 nameFail 记 7 天），不会无限重译，可接受。
   if (single) {
-    for (const w of residueWords(zh)) if (w.length >= 4) return false;
+    const res = residueWords(zh);
+    let solid = 0, camel = false;
+    for (const w of res) {
+      if (w.length < 4) continue;
+      solid++;
+      // 小写紧跟大写 = 肩：拼起来的标识符，不是人取的名字
+      if (/[a-z][A-Z]/.test(w)) camel = true;
+    }
+    if (camel || solid >= 3) return false;
   }
   // R5：译文尾巴混进压缩包后缀就拒收。
   // 真机 2026-11-06：`VAXIS Blood Physics v1.5` 被译成 `VAXIS血迹物理效果v1.5.zip`，
@@ -2652,6 +2771,42 @@ function retranslateNames(texts) {
   saveJson(FAIL_PATH, failCache, 'unkeep retranslate failCache drop batch');
   return { queued: scheduleRetranslate(keys) };
 }
+
+// ---------- F-023-36「名字闸门死路」的补翻入口（2026-12-09）----------
+// 症状：`Camp Sit Poses` 卡片标题永远是英文，下面是全中文简介。
+// 成因：闸门正确认出它是模组名 → 只去 cache.json 要译文 → 状态层还没翻过它 → 没有 →
+//   放弃，且**没有任何回灌通道**（dom-translator 的 name-nopaste 分支原本只有 noteSkip）。
+//   这不是单个样本：任何「今天新装 / 首次出现」的模组名都会这样，全球每个用户都会撞。
+// 修法：DOM 层发起请求 → 这里合并 1 秒内的请求 → 走 batched 重翻（一次落盘 + 一轮 translate），
+//   译文写回 cache.json（仍过状态层验收，不写 domCache，D1 不破）。
+// 限流：同名只请求一次、每会话 ≤30 个 —— 一次误判最多浪费 30 次名字翻译，不会失控。
+const NAME_RETRY_MAX = 30;
+const nameRetryAsked = new Set();
+let nameRetryBuf = [];
+let nameRetryTimer = null;
+function requestNameRetranslate(text) {
+  try {
+    const t = String(text == null ? '' : text).trim();
+    if (!t || t.length < 4 || t.length > 120) return false;
+    if (nameRetryAsked.has(t)) return false;
+    if (nameRetryAsked.size >= NAME_RETRY_MAX) return false;
+    nameRetryAsked.add(t);
+    nameRetryBuf.push(t);
+    log('info', 'name nopaste requeue', { name: t.slice(0, 60), n: nameRetryAsked.size });
+    if (!nameRetryTimer) {
+      nameRetryTimer = setTimeout(() => {
+        const buf = nameRetryBuf;
+        nameRetryBuf = [];
+        nameRetryTimer = null;
+        if (!buf.length) return;
+        try { retranslateNames(buf); } catch (e) { log('warn', 'name requeue fail', String(e)); }
+      }, 1000);
+      if (nameRetryTimer && typeof nameRetryTimer.unref === 'function') nameRetryTimer.unref();
+    }
+    return true;
+  } catch (e) { return false; }
+}
+
 // 右键菜单接管判据：命中的是「已知模组名」才接管，普通界面文本照常弹 Vortex 原生菜单
 function isKnownName(text) {
   const t = String(text == null ? '' : text).trim();
@@ -3511,6 +3666,30 @@ function failCauseText(tally) {
   const head = ks.slice(0, 2).map((k) => `${tally[k]} 条${FAIL_LABEL[k] || k}`);
   return '（' + head.join('，') + (ks.length > 2 ? ' 等' : '') + '）';
 }
+
+/** F-0221-09 + 第七轮 P1-1：全失败弹窗文案的**唯一出处**。
+ *  教训：这条根因提示一开始只接了 translate() 一条链，「一键重翻」和「右键翻译」全失败都没接，
+ *  同一错误在不同入口表现不一致。收成一个函数后，任何入口只要走它就不可能出现漏接。
+ *  入参：results（core 返回，带 __err）、why（失败原因计数）、total（本条链的总条数）、failed。
+ *  返回：{ whole, message } —— whole 表示是否全失败（调用方据此选 error/warning）。
+ *  只在「全失败 + 确有接口类失败原因」时才拼 __err：部分成功说明接口通，__err 只是最后一条，
+ *  不是根因；全是 nocjk/half/format 说明接口是好的，拼 __err 会把人误导去清空关思考框。 */
+function allFailNotice(results, why, total, failed) {
+  const t = why || {};
+  const whole = failed >= total;
+  const ifaceFail = (t.noreply || 0) > 0 || (t.blank || 0) > 0;
+  const apiHint = (whole && ifaceFail) ? apiErrHint(results && results.__err) : '';
+  return { whole, apiHint, message: `${failed} 条全部失败` + failCauseText(t) + apiHint + hintShort() };
+}
+
+/** F-0221-09（0.22.1）：把 core 记下的真实接口错因，安全地带进「全失败」弹窗。
+ *  为什么需要：core 把真因写进 results.__err（HTTP 401/400、网络错、模型空返回等），
+ *  但以前的弹窗只报「N 条没译成中文」，用户根本不知道是 Key 失效还是字段填错。
+ *  四条硬约束（反向审计 H）：
+ *   ① 只认接口类错误白名单 —— 'empty single' 这类非接口原因、格式拒收（__err 为空）都不算；
+ *   ② 脱敏 —— 屏蔽 sk-* 密钥、URL userinfo(user:pass@)，服务端 body 可能任意回显；
+ *   ③ 归一化空白 + 截 120 字，粘到 sticky 通知里不换行刷屏；
+ *   ④ 只在「全部失败」时拼 —— 部分成功说明接口通，且 __err 是全车道最后一条，不是根因。 */
 /** 进度通知节流：跨过 25% / 50% / 75% 各发一条，100% 交给结果通知。
  *  以前是每 25 条一条 —— 300 条会连刷 12 个 toast，用户根本看不过来，而且
  *  「60/300」这种中间值对用户没有任何信息量（进度条在按钮上）。 */
@@ -3559,6 +3738,9 @@ function makeLiveHooks(nid, total, texts, lanes) {
   B.queued = n;
   B.ok = 0;
   B.fail = 0;
+  // hits = 本轮「没进模型」的条数（缓存/词库命中、已翻好的跳过）。必须在接管时归零，
+  // 否则上一批的命中数会赖在这一批头上（面板「批量命中」以前永远是 0，因为根本没人写它）。
+  B.hits = 0;
   B.groups = 0;
   B.lanes = Math.max(0, Number(lanes) || 0);
   B.inflight = [];
@@ -3579,7 +3761,7 @@ function makeLiveHooks(nid, total, texts, lanes) {
       const d = Math.max(0, Number(done) || 0);
       const t = Math.max(n, Number(tot) || 0);   // 单条重试那处初值传 1，真实总数以回调为准
       if (t > 0) B.total = t;
-      // 注意：B.ok 名字叫 ok，实际存的是「已完成条数」（含失败条），面板按「批量翻译中 X/Y」显示，
+      // 注意：B.ok 名字叫 ok，实际存的是「已完成条数」（含失败条），不是成功数。
       // 失败条另有 B.fail 单独展示。**别当成成功数用**——真要成功数得 B.ok - B.fail，
       // 而 B.fail 只统计批量路径（逐条兜底那条路不回调 onItem），相减也不准。
       B.ok = Math.min(d, B.total || d);
@@ -4143,7 +4325,9 @@ async function translate(list, opts) {
       // 只能说「没拿到可用结果」，把具体原文与返回指到日志里。
       const whole = failed >= pending.length;
       if (whole) {
-        notifyAnomaly({ id: 'modname-zh-allfail', type: 'error', title: '模组名没翻出来', message: `${failed} 条全部失败` + failCauseText(why) + hintShort() });
+        // 全失败文案与根因统一由 allFailNotice 产出（见其注释：为什么只接一条链是坑）。
+        const nf = allFailNotice(results, why, pending.length, failed);
+        notifyAnomaly({ id: 'modname-zh-allfail', type: 'error', title: '模组名没翻出来', message: nf.message });
       } else {
         notifyAnomaly({ id: 'modname-zh-partial', type: 'warning', title: '模组名翻译完成', message: `${applied} 条成功，${failed} 条失败` + failCauseText(why) });
       }
@@ -5015,13 +5199,14 @@ async function translateAllFresh(want, dlIds, opts) {
         } catch (e) { log('warn', 'fresh translate post-sync fail', String(e)); }
       }
       if (failed > 0) {
-        const whole = failed >= batch.length;
+        const nf = allFailNotice(results, why, batch.length, failed);
+        const whole = nf.whole;
         notifyAnomaly({
           id: whole ? 'modname-zh-allfail' : 'modname-zh-partial',
           type: whole ? 'error' : 'warning',
           title: whole ? '模组名没翻出来' : '模组名重翻完成',
           message: whole
-            ? `${failed} 条全部失败` + failCauseText(why) + hintShort()
+            ? nf.message
             : `${applied} 条成功，${failed} 条失败` + (synced > 0 ? `，另 ${synced} 条按缓存对齐显示名` : '') + (fixedSkip > 0 ? `，${fixedSkip} 条已固定跳过` : '') + failCauseText(why) + (givenUp ? `，${givenUp} 条已暂停` : ''),
         });
       } else if (!persisted) {
@@ -5041,7 +5226,13 @@ async function translateAllFresh(want, dlIds, opts) {
           });
         }
       }
-      return { applied, cacheOnlyOk, failed, skipped, synced, persisted };
+      // total 供上层判断「是否全失败」（第八轮 A-2：设置页那行字要和弹窗口径一致）
+      // hits 供面板区分「没进模型」与「真进模型」：skipped=已翻好跳过、synced=缓存贴回，
+      // 这两类都没发过请求，必须计入命中而不是成功（用户 22:34 明确要看这个区别）。
+      if (liveStatus.batch) {
+        liveStatus.batch.hits = (Number(liveStatus.batch.hits) || 0) + skipped + synced;
+      }
+      return { applied, cacheOnlyOk, failed, skipped, synced, persisted, total: batch.length };
     };
     // 「一键全部」（未指名）也要扫下载记录：通用批量翻译只认模组条目，
     // 下载行必须由 healStaleDownloadNames 补扫，否则点一次「全部」就漏掉整页下载行。
@@ -5649,10 +5840,13 @@ async function translateSelected(instanceIds) {
     }
     saveJson(CACHE_PATH, cache, 'translateAll batch');
     if (failed > 0) {
-      notifyAnomaly({
-        id: 'modname-zh-partial', type: 'warning', title: '翻译完成',
-        message: `${applied} 条成功，${failed} 条失败` + failCauseText(why),
-      });
+      // 右键翻译此前连「全失败」都不分，0 成功也报 warning「翻译完成」且不带根因。
+      const nf = allFailNotice(results, why, pending.length, failed);
+      notifyAnomaly(nf.whole
+        ? { id: 'modname-zh-allfail', type: 'error', title: '模组名没翻出来',
+          message: nf.message }
+        : { id: 'modname-zh-partial', type: 'warning', title: '翻译完成',
+          message: `${applied} 条成功，${failed} 条失败` + failCauseText(why) });
     } else {
       clearAnomaly();
       notify({ id: 'modname-zh-sel', type: 'success', displayMS: 10000, title: '翻译完成', message: `${applied} 条成功` });
@@ -5735,6 +5929,16 @@ async function healStaleDisplayNames(state) {
           // 再失败一次就永久 given-up（TTL 内）。销账与 bump 必须成对出现在同一分支上。
           if (typeof clearNameFail === 'function') clearNameFail(failKey);
         } else {
+          // F-023-27（2026-12-09）曾在这里加「整条重译一次」，**已回滚**。
+          // 本地 300 条实测（hy-mt2-7b）：46 条会进自愈、重译后 24 条过验收，
+          // 但逐条读过发现它把好译文改坏：
+          //   StarUI 物品栏插件        → 【星界 UI】物品栏模组   （工具名被硬译）
+          //   Jukilop 的克隆人战争…    → 朱基洛普的…            （作者名被硬译）
+          //   面具拆除后的钢铁侠终局版本 → 揭秘钢铁侠终局之战      （Unmasked 译错）
+          // 根因：healWorthy 分不清「Luminous 这种该翻的普通词」和「StarUI / Jukilop
+          // 这种该留的专名」——两者都是「首字母大写的一个英文词」，形态度量没有判别力。
+          // 而验收判据（modNameOk + 零残留）恰好奖励「把专名硬译成中文」，于是改坏也能过。
+          // 这正是用户 2026-11-13 拍板「绝不让规则把结果改差」要防的事，故整段撤回。
           bumpNameFail(failKey, cfg && cfg.provider && cfg.provider.model, cur);
           continue;                              // 补不上就不写（不留半成品）
         }
@@ -5974,6 +6178,49 @@ async function healStaleDownloadNames(state, only) {
 function makeSettingsComponent() {
   const h = React.createElement;
 
+  /** 设置页按钮的悬停/按下反馈（F-023-41，2026-12-09 用户指出「点了很生硬，没有动画」）。
+   *
+   *  为什么必须注入 CSS：本页按钮全用内联 style（`btnStyle`），内联样式**没法写 `:hover` / `:active`**，
+   *  所以按下去除了浏览器默认（Electron 里几乎没有）之外没有任何变化。Vortex 原生按钮有主题过渡动画，
+   *  我们这批就成了「点一下像块木头」。
+   *  作用域只用 `.vmz-settings`（本页根节点类），靠 `!important` 也不去污染别处 —— 页面上其它
+   *  插件/宿主的 button 一律不受影响。
+   *  只注入一次（按 id 判重）；`prefers-reduced-motion` 下关掉位移，只留亮度变化。
+   */
+  function ensureSettingsCss() {
+    try {
+      if (typeof document === 'undefined' || !document.head) return;
+      if (document.getElementById('vmz-settings-css')) return;
+      const st = document.createElement('style');
+      st.id = 'vmz-settings-css';
+      st.textContent = [
+        '.vmz-settings button { transition: filter .12s ease, transform .07s ease,',
+        '  box-shadow .12s ease, opacity .12s ease; }',
+        // ⛔ 这里不能用 border-color：按钮的边框写在内联 style 里（`border: 1px solid …`），
+        //    内联优先级高于样式表，实测 border-color 改了等于没改（computed 仍是 #666）。
+        //    改用 box-shadow 画一圈描边 —— 内联 style 里没有 box-shadow，能生效。
+        '.vmz-settings button:hover:not(:disabled) { filter: brightness(1.35);',
+        '  box-shadow: 0 0 0 1px var(--brand-primary, #4a9eff); }',
+        '.vmz-settings button:active:not(:disabled) { transform: translateY(2px) scale(.96);',
+        '  box-shadow: inset 0 2px 6px rgba(0,0,0,.55); filter: brightness(.8); }',
+        '.vmz-settings button:focus-visible { outline: 2px solid var(--brand-primary, #4a9eff); outline-offset: 1px; }',
+        '.vmz-settings button:disabled { cursor: default; }',
+        // 干活中的转圈指示：画在按钮右侧**内边距里**（绝对定位，不占文档流），
+        // 所以按钮宽度、在行里的位置一个像素都不变（上一版改文字导致整行位移）。
+        '.vmz-settings button.is-busy { position: relative; }',
+        '.vmz-settings button.is-busy::after { content: ""; position: absolute;',
+        '  right: 3px; top: 50%; width: 8px; height: 8px; margin-top: -5px;',
+        '  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;',
+        '  animation: vmz-spin .7s linear infinite; }',
+        '@keyframes vmz-spin { to { transform: rotate(360deg); } }',
+        '@media (prefers-reduced-motion: reduce) {',
+        '  .vmz-settings button:active:not(:disabled) { transform: none; filter: brightness(.8); }',
+        '  .vmz-settings button.is-busy::after { animation: none; opacity: .75; } }',
+      ].join('\n');
+      document.head.appendChild(st);
+    } catch (e) { /* 注入失败只影响观感，不影响功能 */ }
+  }
+
   return class ModNameZhSettings extends React.Component {
     constructor(props) {
       super(props);
@@ -6063,6 +6310,7 @@ function makeSettingsComponent() {
     componentWillUnmount() {
       this._alive = false;
       if (this._tick) clearInterval(this._tick);
+      if (this._clearDomTimer) clearTimeout(this._clearDomTimer);
     }
 
     save(patch) {
@@ -6077,9 +6325,13 @@ function makeSettingsComponent() {
       // F-023-06（用户 10:17 提出的换模型场景）：模型换了但 extraBody 是照旧模型
       // 查文档填的，对新模型可能无效甚至 400。改模型时若已填指令，提示复查一次。
       // 只提示、不清空 —— 那是用户自己填的配置，清空等于替他改数据。
-      if (patch && patch.provider && typeof patch.provider.model === 'string'
-        && String((this.state.cfg.provider || {}).model || '') !== patch.provider.model
-        && String(patch.provider.extraBody || (next.provider || {}).extraBody || '').trim()) {
+      // 二次审计 P3-5：只在「新旧模型名都非空且确实变了」时提示 —— 删空模型名（→''）
+      // 是清空配置，不是换模型，不该弹这句。
+      const pp = (patch && patch.provider) || {};
+      const oldModel = String((this.state.cfg.provider || {}).model || '').trim();
+      const newModel = String(pp.model || '').trim();
+      if (typeof pp.model === 'string' && oldModel && newModel && oldModel !== newModel
+        && String(pp.extraBody || (next.provider || {}).extraBody || '').trim()) {
         try { this.flash('模型已改：请检查「关思考 / 额外请求参数」是否仍适用于新模型', true); } catch (e) { /* ignore */ }
       }
       // 启动时若关着实时翻译，DOM 层根本没被注入；这里补启，否则勾选后毫无反应
@@ -6231,7 +6483,18 @@ function makeSettingsComponent() {
         border: '1px solid var(--brand-border, #666)',
         background: 'var(--brand-bg-3, #3c3c3c)', color: 'inherit',
       };
-      const btnStyleBusy = Object.assign({}, btnStyle, { opacity: 0.5, cursor: 'default' });
+      // F-023-41b（2026-12-09 04:56 用户：「效果有点弱，别的按钮直接就整个变灰」）：
+      // 只降透明度看着像「半透明还在」，不像「已禁用」。这里做成真·变灰：
+      // 去饱和 + 更暗的底色 + 灰字 + 去掉阴影，跟其它按钮的停止态一致。
+      const btnStyleBusy = Object.assign({}, btnStyle, {
+        opacity: 0.55,
+        cursor: 'default',
+        filter: 'grayscale(0.85)',
+        background: 'var(--brand-bg-2, #2d2d2d)',
+        color: 'rgba(180,180,180,0.75)',
+        borderColor: 'rgba(120,120,120,0.45)',
+        boxShadow: 'none',
+      });
 
       /** 数值行：输入框只改草稿，点「应用」或回车才写配置；改过没应用会提示「未应用」 */
       const numRow = (label, key, min, max, hint) => {
@@ -6275,6 +6538,34 @@ function makeSettingsComponent() {
           const arr = (v) => (Array.isArray(v) ? v : []);
           const inflight = arr(L.inflight);
           const recent = arr(L.recent);
+          // 用户 2026-12-08 22:19：「批量翻译是不是翻译？为什么要那么割裂？」
+          // —— 对，两条路径都在翻同一批文本、打同一个模型、共用一个缓存，
+          // 数字必须合成一个总数。这里只做**显示层合并**，不改任何计数写入点：
+          //   成功 = 实时命中 + 实时模型 + 批量命中 + 批量模型
+          //   失败 = 实时失败 + 批量失败
+          //   进度 = 成功+失败 / (实时总数 + 批量总数)
+          // 唯一要防的是两边重复计同一条：批量路径计数的是它自己 pending 里的条目，
+          // 实时路径计数的是页面新出现的节点，两条来源不重叠（同一文本已在缓存时，
+          // 实时侧走 live.hits，批量侧根本不会把它放进 pending），所以相加不会重复。
+          const Bm = (L.batch) || {};
+          // ⚠ 两个 ok 字段语义不同，别混用：
+          //   live.ok  = 实时路径里**真贴到屏幕上**的条数（dom-translator.js:2314，失败走 live.fail）
+          //   batch.ok = 批量路径的**「已完成条数」含失败**（index.js:3609 注释）
+          // 所以批量侧成功必须减掉失败，实时侧不能减（减了会把成功数扣成 0）。
+          const bOk = Math.max(0, (Number(Bm.ok) || 0) - (Number(Bm.fail) || 0));
+          const lOk = Math.max(0, Number(L.ok) || 0);
+          const okSum = (Number(L.hits) || 0) + lOk + (Number(Bm.hits) || 0) + bOk;
+          const failSum = (Number(L.fail) || 0) + (Number(Bm.fail) || 0);
+          const totalSum = Math.max(okSum + failSum, (Number(Bm.total) || 0));
+          const livePart = (Number(L.hits) || 0) + lOk;
+          const batchPart = (Number(Bm.hits) || 0) + bOk;
+          // 用户 2026-12-08 22:34 追加：「哪些是没有进模型翻译的？哪些词，哪些缓存」
+          //   —— 成功数必须再切一刀：**没进模型的**（词库/缓存命中、模型判定无需翻译）
+          //      和**真进模型的**（发过请求、拿回中文）对用户意义完全不同：
+          //      前者零成本、零延迟，后者烧额度。混成一个「成功」看不出钱花在哪。
+          const hitSum = (Number(L.hits) || 0) + (Number(Bm.hits) || 0);
+          const modelSum = lOk + bOk;
+          const busy = !!Bm.running || inflight.length > 0;
           return h('div', {
             style: {
               margin: '10px 0 0 158px', padding: '8px 10px', borderRadius: 3, fontSize: 12, lineHeight: 1.75,
@@ -6283,7 +6574,7 @@ function makeSettingsComponent() {
             },
           },
             h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 } },
-              h('span', { style: { fontWeight: 600 } }, '实时队列 · 当前页面'),
+              h('span', { style: { fontWeight: 600 } }, busy ? '正在翻译' : '翻译结果'),
               h('span', {
                 style: { cursor: 'pointer', padding: '0 8px', opacity: 0.8, fontSize: 15, lineHeight: 1.2 },
                 onClick: () => this.setState({ queueOpen: false }),
@@ -6298,13 +6589,48 @@ function makeSettingsComponent() {
                   L.lastDoneAt ? ' · 上次完成 ' + Math.max(0, Math.round((nowMs - L.lastDoneAt) / 1000)) + ' 秒前' : ' · 还没开始翻'),
               h('span', { style: { opacity: 0.7 } },
                 ' ｜ 排队 ' + (L.queued || 0) + ' 条 · 并发 ' + (L.lanes || 0) + ' 路')),
-            h('div', { style: { opacity: 0.85 } },
-              '词库直接命中 ' + (L.hits || 0) + ' 条（不调模型）· 模型翻译 ' + (L.ok || 0) + ' 条 · 失败 ' + (L.fail || 0),
-              L.per ? ' · 本批共 ' + L.per + ' 组' : '',
+            // 用户 2026-12-08 22:19：「批量翻译是不是翻译？为什么要那么割裂？」
+            // 一套数字：成功 / 失败 / 进度。括号里只交代数字来自哪条路径，不另立统计。
+            h('div', { style: { marginBottom: 2 } },
+              h('span', { style: { color: '#4caf6a', fontWeight: 600 } }, '成功 ' + okSum + ' 条'),
+              h('span', { style: { color: failSum > 0 ? '#d9534f' : 'inherit', fontWeight: failSum > 0 ? 600 : 400 } },
+                ' · 失败 ' + failSum + ' 条'),
+              h('span', { style: { opacity: 0.7 } }, totalSum > 0 ? ' · 进度 ' + (okSum + failSum) + '/' + totalSum : ''),
+              h('span', { style: { opacity: 0.55 }, title: '页面 ' + livePart + ' 条 · 批量 ' + batchPart + ' 条' },
+                '（页面 ' + livePart + ' · 批量 ' + batchPart + '）'),
               L.modelDown ? h('span', { style: { color: '#e08b2a' } }, ' ｜ 模型无响应，已暂停重试（每 2 分钟自动探活；点「测试连接」或任意翻译按钮会立刻重试）') : null),
+            // 成功的内部构成：零成本的命中 vs 真烧额度的模型调用，分开写清楚（用户 22:34 要求）
+            okSum > 0
+              ? h('div', { style: { opacity: 0.85, marginBottom: 2 } },
+                h('span', { style: { color: '#7aa7d9' } }, '其中 · 缓存/词库命中 ' + hitSum + ' 条'),
+                h('span', { style: { opacity: 0.75 } }, '（没进模型，零消耗）'),
+                h('span', { style: { opacity: 0.55 } }, ' ｜ '),
+                h('span', { style: { color: '#4caf6a' }, title: '真向模型发过请求并拿回中文的条数' }, '模型翻译 ' + modelSum + ' 条'),
+                modelSum === 0 && hitSum > 0
+                  ? h('span', { style: { opacity: 0.6 } }, '（这批全是命中，没花额度）')
+                  : null)
+              : null,
+            // 「哪些词」—— 用户 22:34 明确要能看见具体是哪些，不只是数字
+            arr(L.recentHits).length > 0
+              ? h('div', {
+                style: { opacity: 0.7, marginBottom: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+                title: arr(L.recentHits).join('、'),
+              }, '命中示例：' + arr(L.recentHits).slice(0, 8).join('、')
+                + (arr(L.recentHits).length > 8 ? ' 等 ' + arr(L.recentHits).length + ' 条' : ''))
+              : null,
+            totalSum > 0
+              ? h('div', {
+                style: { height: 4, borderRadius: 2, background: 'rgba(127,127,127,0.25)', margin: '4px 0 6px' },
+                title: (okSum + failSum) + ' / ' + totalSum,
+              }, h('div', {
+                style: {
+                  height: 4, borderRadius: 2, background: failSum > 0 ? '#4caf6a' : '#4caf6a',
+                  width: Math.min(100, Math.round(((okSum + failSum) / totalSum) * 100)) + '%',
+                },
+              }))
+              : null,
             inflight.length > 0
-              ? h('div', null,
-                h('div', { style: { opacity: 0.65, margin: '6px 0 2px' } }, '正在发送（每条从真正发出时开始计时）'),
+              ? h('div', null,                h('div', { style: { opacity: 0.65, margin: '6px 0 2px' } }, '正在发送（每条从真正发出时开始计时）'),
                 inflight.slice(0, 12).map((it, i) => h('div', { key: 'if' + i, style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } },
                   h('span', { style: { opacity: 0.5 } }, ' › '),
                   String((it && it.text) || '').slice(0, 90),
@@ -6313,12 +6639,23 @@ function makeSettingsComponent() {
             recent.length > 0
               ? h('div', null,
                 h('div', { style: { opacity: 0.65, margin: '8px 0 2px' } }, '最近完成'),
+                // 用户 2026-12-08 21:41：一堆红叉但看不出是内容问题还是服务端打嗝。
+                // 有真因就把这一批的错因（人话）挂在列表上方，红叉旁边不再猜。
+                L.lastErr ? h('div', {
+                  style: { color: '#d9534f', opacity: 0.95, margin: '0 0 4px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+                  title: String(L.lastErr),
+                }, '本批失败原因：' + apiErrHint(L.lastErr).replace(/^；/, '').slice(0, 120)) : null,
                 recent.slice(0, 15).map((it, i) => h('div', {
                   key: 'rc' + i, style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
                 },
-                  h('span', { style: { color: (it && it.ok) ? '#4caf6a' : '#d9534f' } }, (it && it.ok) ? ' ✓ ' : ' ✗ '),
+                  // 三态：✓ 真翻出来了 / ⊘ 模型判定无需翻译（灰，不是失败）/ ✗ 失败
+                  it && it.noop
+                    ? h('span', { style: { opacity: 0.5 } }, ' ⊘ ')
+                    : h('span', { style: { color: (it && it.ok) ? '#4caf6a' : '#d9534f' } }, (it && it.ok) ? ' ✓ ' : ' ✗ '),
                   String((it && it.text) || '').slice(0, 46),
-                  (it && it.ok) ? h('span', { style: { opacity: 0.8 } }, ' → ' + String(it.zh || '').slice(0, 34)) : null,
+                  it && it.noop
+                    ? h('span', { style: { opacity: 0.5 } }, ' 无需翻译（专名/标识符，不送模型）')
+                    : ((it && it.ok) ? h('span', { style: { opacity: 0.8 } }, ' → ' + String(it.zh || '').slice(0, 34)) : null),
                   h('span', { style: { opacity: 0.45 } }, '  ' + secs(it && it.ms)))))
               : null,
             // ── 批量翻译（「清空缓存并全部重翻」「翻译选中」等按钮触发的路径）──
@@ -6329,21 +6666,14 @@ function makeSettingsComponent() {
               const bRecent = arr(B.recent);
               const bInflight = arr(B.inflight);
               if (!B.running && !B.doneAt && bRecent.length === 0) return null;
-              const bTotal = Math.max(0, Number(B.total) || 0);
-              const bDone = Math.max(0, Math.min(bTotal || Infinity, Number(B.ok) || 0));
+              // 用户 2026-12-08 22:19：批量翻译也是翻译，统计已合并到上面那一套。
+              // 这块只保留「正在发送 / 最近完成」的明细，不再单独报一套成功/失败数字。
               return h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px solid rgba(127,127,127,0.25)' } },
-                h('div', { style: { fontWeight: 600, opacity: 0.9 } }, '批量翻译'),
-                h('div', { style: { opacity: 0.9 } },
+                h('div', { style: { fontWeight: 600, opacity: 0.85, marginBottom: 2 } }, '批量翻译明细'),
+                h('div', { style: { opacity: 0.75 } },
                   B.running
-                    ? h('span', null,
-                      h('b', null, '批量翻译中 ' + bDone + '/' + bTotal),
-                      ' · 并发 ' + Math.max(0, Number(B.lanes) || 0) + ' 路 · 最近 ' + bRecent.length + ' 条')
-                    : h('span', { style: { opacity: 0.8 } },
-                      '上次批量完成'
-                      + (B.doneAt ? ' ' + Math.max(0, Math.round((nowMs - B.doneAt) / 1000)) + ' 秒前' : '（时间未知）')),
-                  h('span', { style: { opacity: 0.7 } },
-                    ' ｜ 在飞 ' + bInflight.length + ' 条 · ' + Math.max(0, Number(B.groups) || 0) + ' 组 · 排队 '
-                    + Math.max(0, Number(B.queued) || 0) + ' 条 · 失败 ' + Math.max(0, Number(B.fail) || 0))),
+                    ? '进行中 · 并发 ' + Math.max(0, Number(B.lanes) || 0) + ' 路 · 在飞 ' + bInflight.length + ' 条 · 排队 ' + Math.max(0, Number(B.queued) || 0) + ' 条'
+                    : '上次批量完成' + (B.doneAt ? ' ' + Math.max(0, Math.round((nowMs - B.doneAt) / 1000)) + ' 秒前' : '（时间未知）')),
                 bInflight.length > 0
                   ? h('div', null,
                     h('div', { style: { opacity: 0.65, margin: '6px 0 2px' } }, '正在发送（批量）'),
@@ -6365,15 +6695,31 @@ function makeSettingsComponent() {
                       (it && it.ok) ? h('span', { style: { opacity: 0.8 } }, ' → ' + String(it.zh || '').slice(0, 34)) : null)))
                   : null);
             })(),
-            h('div', { style: { opacity: 0.5, marginTop: 6 } },
-              '失败数一直涨、页面还是英文 → 多半是模型上下文不够（日志里会写 Context size has been exceeded）：把 LM Studio 的 Context Length 调大，或把「每批送翻条数」调小。正在发送的条目卡很久 → 本地 7B 算力不够，并发填成和 LM Studio 的 Parallel Requests 一样。'));
+            // 用户 2026-12-08 23:20：原来这里常驻一句「失败数一直涨…多半是上下文不够…
+            // LM Studio 的 Context Length 调大…日志里会写…」——三个毛病：①常驻，失败明明 0
+            // 也显示，看着像实时报警；②写死本地软件，主力云端时全是错方向；③让人去看日志。
+            // 改成**只在真出错时**出现，内容取面板内已有的真实状态（本批失败原因 / 模型无响应），
+            // 不再常驻、不再提本地软件、不再让人翻日志。
+            (failSum > 0 || L.modelDown)
+              ? h('div', { style: { opacity: 0.75, marginTop: 6, color: '#c98b2e' } },
+                L.modelDown
+                  ? '模型连续无响应，已暂停重试（每 2 分钟自动探活）。点「测试连接」可立刻重试；接口地址或密钥不对也会这样。'
+                  : (L.lastErr
+                    ? '有失败，具体原因见上方「本批失败原因」；确认接口/密钥没问题后，点「立即翻译（只补缺的）」重试失败条目。'
+                    : '有失败条目，点「测试连接」确认接口可用，再点「立即翻译（只补缺的）」重试。'))
+              : null);
         } catch (e) {
           return h('div', { style: { margin: '10px 0 0 158px', opacity: 0.9 } },
             '队列面板渲染出错（不影响翻译）：' + String(e).slice(0, 60));
         }
       })();
 
-      return h('div', { style: { maxWidth: 760, fontSize: '13px', padding: '8px 0' }, 'data-zh-skip': '1' },
+      ensureSettingsCss();
+      return h('div', {
+        className: 'vmz-settings',
+        style: { maxWidth: 760, fontSize: '13px', padding: '8px 0' },
+        'data-zh-skip': '1',
+      },
         h('div', { style: { marginBottom: 10, opacity: 0.85 } },
           '把模组列表里的英文名自动翻译成中文。支持本地 LM Studio / Ollama / 任意 OpenAI 兼容云端接口。'),
         row('接口地址 (baseUrl)',
@@ -6395,6 +6741,13 @@ function makeSettingsComponent() {
         row('模型名（必填）',
           mkInput(p.model, (v) => this.save({ provider: Object.assign({}, p, { model: v }) }),
             '本地多个/云端几十个模型时自动选不可靠，必须指定：如 hy-mt2-7b / deepseek-chat')),
+        // F-0221-26（用户 23:43 要求）：模型名下方补一条「云端优先官方模型」的排障经验。
+        // 只写提示、不改判据；data-zh-skip 防止这条说明被 DOM 层当待翻文本送模型。
+        h('div', {
+          key: 'officialModelHint',
+          style: { margin: '4px 0 8px 158px', opacity: 0.8, fontSize: '12px', lineHeight: 1.6 },
+          'data-zh-skip': '1',
+        }, '云端优先使用服务商官方接口和官方模型名。中转站 / 第三方转发对并发和连续请求的支持不一致，容易出现超时、429/5xx 或整批失败；排障时换回官方模型后恢复正常的情况很常见。模型名按服务商后台或官方文档原样填，带命名空间（如 组织/模型名）要整段照抄。'),
         // F-023-01：用户自填的额外请求参数（如关思考指令），随 provider 一起存、一起透传。
         // F-023-05：不内置任何厂商指令，说明只写「查所用模型的官方文档」。
         // F-023-07（用户 10:29 首次反馈 + 10:38 截图复验）：照 numRow 的结构写——
@@ -6419,7 +6772,7 @@ function makeSettingsComponent() {
         row('',
           mkCheck(!!c.collectMode, (v) => this.save({ collectMode: v }), '采集模式：把页面上遇到的英文记录到 collected.json（补全固定词表用）')),
         numRow('并发路数', 'concurrency', 1, 10,
-          '同时向模型发几个请求。LM Studio 里 Parallel Requests 填几，这里就填几（本地一般 2-4）。填多了只会排队超时，不会更快。'),
+          '同时向模型发几个请求。本地端点看服务端并发上限，云端按服务商限流填；填多了只会排队超时，不会更快。'),
         numRow('每批送翻条数', 'batchSize', 1, 50,
           '一次最多把多少条文本交给模型（默认 20 条文本，不是 20 个字）。每组条数按接口地址自动分档：本地端点最多 12 条（小模型输出稳定性），云端/远程端点最多 24 条；填更大只影响切批策略，不会突破该档位。长文本仍会自动按长度再切小批，一般不用改。'),
         row('',
@@ -6467,9 +6820,13 @@ function makeSettingsComponent() {
                 });
                 // 这几条只写页面内那行字：系统通知已经由 translateAllFresh 内部发过
                 // （带失败名单的完整版），再叠一条同义通知就是两条重复提示。
+                // 第八轮 A-2：全失败时不能写「✓ …（下次自动重试）」——铃铛那条已经说
+                // 「N 条全部失败 + 根因 + 先清空该框重试」，同一屏两句相反（且 ✓ 暗示没事）。
+                // 页面这行只做摘要、把用户引到铃铛，不再自己造一个「会自动重试」的承诺。
                 if (s.error) this.flash('✗ ' + s.error, false, { quiet: true });
                 else if (s.none) this.flash('✓ 没有要翻的模组名（列表里已是中文或没有模组）', true, { quiet: true });
-                else if (s.failed > 0) this.flash(`✓ ${s.applied} 条成功，${s.failed} 条失败（下次自动重试）`, true, { quiet: true });
+                else if (s.failed >= s.total && s.total > 0) this.flash(`✗ ${s.failed} 条全部失败，原因见上方通知`, false, { quiet: true });
+                else if (s.failed > 0) this.flash(`${s.applied} 条成功，${s.failed} 条失败，原因见上方通知`, true, { quiet: true });
                 else this.flash(`✓ ${s.applied} 条成功`, true, { quiet: true });
               } catch (e) {
                 this.flash('✗ 重翻出错：' + String(e && e.message ? e.message : e).slice(0, 60), false);
@@ -6568,6 +6925,75 @@ function makeSettingsComponent() {
               this.setState({ busy: '' });
             }
           } }, this.state.busy === 'clear' ? '清空重翻中…' : '清空缓存并全部重翻（强制）'),
+          // F-023-29（2026-12-09 用户要求）：单独清「浏览页/页面文本」这一份缓存。
+          //  为什么需要独立按钮：`清空缓存并全部重翻（强制）` 是四份缓存一起清 + 全量重翻
+          //  （domCache / cache / failCache / nameFail），代价是整轮重翻；而现实中经常只是
+          //  「浏览页某几条译得不对，想让它重新翻一遍」，模组名那边的译文是好的，不该陪跑。
+          //  只清 domCache：不碰 cache.json（模组名）、不碰 nameFail/failCache 之外的账本，
+          //  清完用 kickDomLayer 置脏让 DOM 层在 2 秒内重扫入队，不用等页面变化。
+          h('button', {
+            // F-023-41c（2026-12-09 05:0x 用户：「按了之后会变位置，恢复后又移回来」）：
+            // 上一版把文字换成「清空中…」，字短了 → 按钮宽度跟着变 → 旁边元素一起位移。
+            // 反馈不能靠改文字宽度：文字一个字都不动，进度用 CSS 伪元素画在**内边距里**
+            // （绝对定位，脱离文档流），宽度与位置恒定。
+            className: this.state.busy === 'clearDom' ? 'is-busy' : undefined,
+            style: (running === true || this.state.busy === 'clearDom') ? btnStyleBusy : btnStyle,
+            disabled: running === true || this.state.busy === 'clearDom',
+            onClick: () => {
+              try {
+                if (running) { this.flash('正在翻译中，等这一轮跑完再清空浏览页缓存', false); return; }
+                // F-023-41：按钮自反馈。以前点了只有铃铛一条提示、按钮本身全程不变
+                // （用户：「按了之后什么动都不动，一点效果都没有」）。清空 + 写盘是同步的，
+                // 但紧接着要等 DOM 层 2 秒重扫，这段时间按钮必须看得出「正在干活」。
+                this.setState({ busy: 'clearDom' });
+                const before = Object.keys(domCache)
+                  .filter((k) => k !== '_ver' && typeof domCache[k] === 'string').length;
+                // 顺序不能颠倒：先建「译文 → 原文」反查表，把屏幕上已经是中文的节点还原成英文，
+                // 再清 domCache。反了的话原文只剩在已删的键里，屏幕上那些中文就永久卡住
+                // —— 重扫时 looksChinese 判 has-cjk 直接跳过，永远不会重翻（实测）。
+                const rev = new Map();
+                for (const k of Object.keys(domCache)) {
+                  if (k === '_ver') continue;
+                  const v = domCache[k];
+                  if (typeof v !== 'string') continue;
+                  const t = v.trim();
+                  if (!t || t === k) continue;
+                  // 一译多源时取第一条即可：还原只是为了让英文重新进翻译流程，
+                  // 拿哪个同义原文都能翻回同一句中文。
+                  if (!rev.has(t)) rev.set(t, k);
+                }
+                let reverted = 0;
+                if (typeof domRevertRef === 'function') {
+                  try { reverted = domRevertRef(rev) || 0; } catch (e) { log('warn', 'revert dom texts fail', String(e)); }
+                }
+                Object.keys(domCache).forEach((k) => { if (k !== '_ver') delete domCache[k]; });
+                saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge only');
+                // 必须写 seed-skip：同版本内 seed 恢复段的判据是「没被跳过 && domCount===0」，
+                // 清空后正好命中，不写就会把出厂种子灌回来 —— 用户看到「清空了，重启又回来」。
+                saveJson(SEED_SKIP_PATH, { ver: extVerOf(), at: Date.now() }, 'seed skip write');
+                kickDomLayer('clear dom cache only');
+                this.setState({ stats: { dom: 0, mod: cacheEntryCount(cache), fail: this.state.stats.fail } });
+                this.flash(before
+                  ? `✓ 已清空浏览页译文缓存 ${before} 条${reverted > 0 ? `，${reverted} 处已还原为英文` : ''}，正在重新翻译`
+                  : '没有可清的浏览页译文缓存', true);
+              } catch (e) {
+                log('error', 'clear dom cache only', String(e));
+                this.flash('✗ 清空失败：' + String(e).slice(0, 60), false);
+              } finally {
+                // 一直挂着「清空中…」会让人以为还没完 —— 2 秒后重扫自己会跑，这里到点就复原。
+                // 但也不能立刻复原：清空+写盘是同步的（几毫秒），立刻复原等于用户根本看不到
+                // 「清空中… + 变灰」这个状态（用户 04:56：「效果有点弱」）。留 900ms 让它可见。
+                if (this._clearDomTimer) clearTimeout(this._clearDomTimer);
+                this._clearDomTimer = setTimeout(() => {
+                  if (this._alive === false) return;
+                  this.setState({ busy: '' });
+                }, 900);
+                if (this._clearDomTimer && typeof this._clearDomTimer.unref === 'function') {
+                  this._clearDomTimer.unref();
+                }
+              }
+            },
+          }, '清空浏览页缓存（只清页面文本，不动模组名）'),
           h('button', {
             style: (running === true) ? btnStyleBusy : btnStyle,
             disabled: running === true,
@@ -6746,6 +7172,7 @@ function makeSettingsComponent() {
           h('div', null, '「测试连接」只探模型通不通，不翻任何东西。'),
           h('div', null, '「立即翻译（只补缺的）」补齐当前缺译文的、失败的、被放弃的名字；已有译文与界面文本都不动。'),
           h('div', null, '「清空缓存并全部重翻（强制）」把界面文本与模组名译文一起清掉重来，失败的和已放弃的一并重试；出厂词库、词级固定译名表、模型配置、保留英文名单都不动。'),
+          h('div', null, '「清空浏览页缓存（只清页面文本）」只清浏览页 / 页面文本那一份译文（domCache），模组名译文与失败账本都不动 —— 只改浏览页那几条时用它，不用陪跑整轮重翻。'),
           h('div', null, '「还原全部英文名」只把模组显示名改回英文，不删任何译文缓存。'),
           h('div', null, '「清空保留英文词表」只清你自己右键保留的那份，出厂词库不动。'),
           h('div', null, '「自检」列出本页还有哪些英文没翻，只读，不发请求、不改缓存。'),
@@ -6914,6 +7341,9 @@ function main(context) {
           if (enFreqSet.size) log('info', 'en-freq loaded', { common: enFreqSet.size - enDomainSet.size, domain: enDomainSet.size });
         }
       }
+      // F-023-28：算一遍「哪些用户术语太宽泛、不该参与遮罩」，交给 translate-core。
+      // 必须在 enFreqSet 之后算（判据要用常用词表）。
+      cfg.maskSkip = broadMaskSkip(cfg.terms);
       // 明确保持英文的名字（gamenames-keep.json）：
       // **不要**写进 domCache 来表达「保持英文」。DOM 层启动自清洗的判据就是
       // 「值等于键 = 假翻译，删掉」，写进去会被同一进程立刻清光，机制等于没有。
@@ -7448,6 +7878,8 @@ function main(context) {
         nameGate,
         unfinishedName,
         nameTranslationOf: nameTranslationOf,
+        // F-023-36：闸门认出来却没有译文的「名字死路」补翻入口（限流在 requestNameRetranslate 内）
+        requestNameRetranslate: requestNameRetranslate,
         // F-022-31（0.22）：下载文件名贴名走下载链专用查缓存（先 dlname: 再单向借裸键）。
         // 不给它，DOM 的文件名通道只能走 nameTranslationOf —— 而那条已经**不再**回退扫
         // dlname: 前缀键（口径与 findCacheByStem 对齐），下载行会白丢中文贴屏。
@@ -7467,6 +7899,7 @@ function main(context) {
       domStarted = true;
       // kick 只在新形态下拿得到（老形态返回 undefined，按成功处理）
       domKickRef = (domRes && typeof domRes.kick === 'function') ? domRes.kick : null;
+      domRevertRef = (domRes && typeof domRes.revertByMap === 'function') ? domRes.revertByMap : null;
       log('info', 'dom layer started');
       return true;
     } catch (e) {
