@@ -21,9 +21,107 @@
 // 用户看到的直接就是中文，不会先闪一下英文。只有词库也没有的才排队等模型。
 
 const CJK = /[\u4e00-\u9fa5\u3400-\u4dbf]/;
+
+// ── 文字系统判据（F-022-53，2026-12-08 用户要求「该翻的都翻」）────────────────
+// 旧判据只有两档：①「有汉字 ⇒ 已经是中文」②「≥2 个拉丁字母 ⇒ 可译」。
+// 真机日志实证（`trans:no-letters` / `unit:has-cjk`）两处都错：
+//   ① 日文（汉字+假名）有汉字 → 被判「已是中文」**永不翻译**，还归到 has-cjk 里静默掉；
+//   ② 韩文/纯假名/俄文/泰文/阿拉伯文/希伯来文/印地文 没有拉丁字母 → 被判「没有可译文字」
+//      永不送翻。西里尔与希腊更别扭：< 0x2fff 被算进「总字符」却不在白名单里，
+//      于是比例永远不达标（希腊文块级能翻、节点级翻不了，同一种文字两套结论）。
+// 现在把「汉字 ≠ 中文」「拉丁字母 ≠ 可译文字」这两件事说清楚。
+// 覆盖：希腊/西里尔/亚美尼亚/希伯来/阿拉伯/天城文/孟加拉/泰米尔/泰/老挝/缅甸/格鲁吉亚/
+//      谚文(jamo+音节+兼容)/平假名/片假名(含半角)。
+const NONLATIN_SCRIPT = /[\u0370-\u03ff\u0400-\u052f\u0530-\u058f\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0980-\u09ff\u0b80-\u0bff\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u10a0-\u10ff\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3130-\u318f\u31f0-\u31ff\uac00-\ud7af\uff66-\uff9f]/;
+
+/** 这段**已经**是中文了吗？含汉字**且**不含任何其它文字系统。
+ *  日文（汉字+假名）→ false（要翻）；中文里夹英文单词 → true（不翻，与旧行为一致）；
+ *  纯假名/纯谚文/纯西里尔 → false（没有汉字，交给 hasLetters 判可译性）。 */
+function looksChinese(s) {
+  const t = String(s == null ? '' : s);
+  return CJK.test(t) && !NONLATIN_SCRIPT.test(t);
+}
+
+/** 这段有没有「可译文字」：≥2 个拉丁字母，或任意非拉丁文字系统的字符。
+ *  （旧的 `/[A-Za-z]{2,}/` 单独用，等于认定「只有英文可译」。） */
+function hasLetters(s) {
+  const t = String(s == null ? '' : s);
+  return /[A-Za-z]{2,}/.test(t) || NONLATIN_SCRIPT.test(t);
+}
+
 // 零宽字符：Vortex 动态文案实测形态。必须与 index.js 的 ZW_RE/normKey 同一份口径，
 // 否则「译文反查」「归一化查缓存」在带零宽字符的文本上会漏（modname-namepaste-test 组 9 对拍）。
-const ZW_RE = /[\u200b-\u200d\u2060\ufeff]/g;
+// F-022-20（0.22）：补齐 U+2061-2064 不可见运算符、U+00AD 软连字符、U+200E/200F（LRM/RLM）、
+// U+202A-202E bidi 嵌入/覆写、C0 控制符与 DEL（留 \t\n\r 给后面的 \s+ 折叠）。
+// 三处（本文件 ZW_RE / index.js normKey / index.js canonicalName）必须逐字符一致。
+const ZW_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g;
+/** 取样顺序：可见优先 → 入队先后（= DOM 文档顺序）→ 不按长度重排。
+ *
+ *  F-022-58（2026-12-08 用户真机反馈「简介必须从上到下翻」）。
+ *  旧实现是「可见优先 → **短的优先** → 早入队的优先」，真机数据已证死：
+ *  清缓存后同一轮写入的 domCache 前 18 条源文长度是
+ *  17/10/13/15/17/17/18/20/21/22/23/25/31/31/33/38/53/61（严格升序），
+ *  而 12 条 ≥150 字的长简介全部堆在每批**末尾**（第 20~23 / 82~85 / 94~96 / 138 位），
+ *  238 字的正文片段更是压到最后 —— 用户看到的就是「先零散几个词变中文，
+ *  之后才一段段慢慢变」，而不是从上往下推。
+ *
+ *  为什么「入队顺序 = DOM 文档顺序」：walk() 是 document.body 的 DFS 前序，
+ *  每遇到文本节点就把所属叶子块 processBlock→enqueue，queue 是 Set（保持插入序）。
+ *  所以只要按 ts 排（同一毫秒的靠 V8 稳定排序保住插入序），就是页面从上到下。
+ *  末位**必须 return 0**，不能退回按长度兜底 —— 一轮扫描里几十条往往同毫秒入队，
+ *  按长度兜底等于把「短的先走」又装回来了（旧 bug 就是这么复发的）。
+ */
+function compareQueueOrder(a, b, meta) {
+  const ma = meta.get(a) || {};
+  const mb = meta.get(b) || {};
+  if (!!ma.visible !== !!mb.visible) return ma.visible ? -1 : 1;
+  const dt = (ma.ts || 0) - (mb.ts || 0);
+  if (dt !== 0) return dt;
+  return 0;
+}
+
+/** 蛇形标识符（机器名，不是给人看的文案）：`KaiCore_General`、`Makima_Sight`、
+ *  `HogwartsLegacy-SaveEditor_v1.0.0`、`mod_Black_Pyramid_v0.1_Rus`。
+ *
+ *  F-022-63（2026-12-08 用户纠正「你说全库只有一个实例，我还有几千上万个名字」）。
+ *  用真语料 `local-docs/audit-corpus/` 定量（24286 条去重）：
+ *    含下划线 1297 → 无空格蛇形 938 → `fileStemOf` 压缩包通道已接管 665
+ *    → **仍会送翻 273 条**（其中纯蛇形 110 条）。
+ *  这 273 条送翻只会产出「KaiCore_通用」「Makima_视线」这类半翻垃圾 —— 比保持英文更糟，
+ *  而且会写进 domCache 永久固化。
+ *
+ *  判据只用「无空格 + 含下划线」：人写的名字有空格，机器标识符没有，这一条就够分开。
+ *  三类放行：
+ *    ① 无空格蛇形（主力形态）；
+ *    ② 「A / B / C」斜杠清单：每段无空格、且至少一段带下划线
+ *      （真机 `Eve_Sit_legcrossing / ArmFolding / ChinResting / LeanForward`）；
+ *    ③ 以上都要过字符集闸门（只允许标识符字符），挡掉带正文标点的句子。
+ *  刻意**不拦**驼峰（`WolfCompanionRemastered`）：那是我们的 `camelSplitWord` 通道，
+ *  该拆开翻，拦了反而错。 */
+function looksLikeIdentifier(s) {
+  const t = String(s == null ? '' : s).trim();
+  if (!t || t.length < 4 || t.length > 160) return false;
+  // 剥伪标签/占位符后再判字符集（块级序列化会带 `<i1>`）
+  const core = t.replace(/<\/?i\d+>/g, '').replace(/\{\{\d+\}\}/g, '').trim();
+  if (!core) return false;
+  const isSeg = (x) => /^[A-Za-z0-9_.\-]+$/.test(x) && (x.match(/[A-Za-z]/g) || []).length >= 2;
+  // ② 斜杠清单：每段无空格、至少一段带下划线
+  if (/\/|\s{2,}/.test(t) && /\s*\/\s*/.test(t)) {
+    const parts = t.split(/\s*\/\s*/).map((x) => x.trim()).filter(Boolean);
+    if (parts.length >= 2 && parts.every((p) => !/\s/.test(p) && isSeg(p))
+      && parts.some((p) => p.includes('_'))) return true;
+  }
+  // ① 无空格蛇形
+  if (/\s/.test(t)) return false;
+  if (!core.includes('_')) return false;
+  if (!/^[A-Za-z0-9_.\-]+$/.test(core)) return false;
+  const segs = core.split(/[_]+/).filter(Boolean);
+  if (segs.length < 2) return false;
+  // 纯数字段（`0_4` / `1_0`）是版本号变体，不是标识符
+  if (segs.every((x) => /^\d+$/.test(x))) return false;
+  return segs.some((x) => (x.match(/[A-Za-z]/g) || []).length >= 2);
+}
+
 // 半句碎片的「裸虚词」表（模块级：启动自检在 startDomTranslator 开头就要用它，
 // 放函数体内会撞 TDZ —— Cannot access 'DANGLING_WORDS' before initialization）
 const DANGLING_WORDS = /^(?:the|a|an|while|with|of|to|in|on|for|and|or|but|is|are|was|were|by|at|from|as|that|this|these|those|it|its|if|so|than|then|when|which|who|whom|what|how|no|not|can|could|will|would|shall|should|may|might|must|do|does|did|has|have|had|be|been|being|about|into|over|under|between|during|before|after|above|below|up|down|out|off|again|further|once|here|there|all|any|both|each|few|more|most|other|some|such|only|own|same|too|very|just|also|because|until|where|why)$/i;
@@ -146,6 +244,9 @@ function startDomTranslator(opts) {
   const nameGate = typeof opts.nameGate === 'function' ? opts.nameGate : null;
   const unfinishedName = typeof opts.unfinishedName === 'function' ? opts.unfinishedName : null;
   const nameTranslationOf = typeof opts.nameTranslationOf === 'function' ? opts.nameTranslationOf : null;
+  // F-022-31（0.22）：下载链专用查缓存。模组链的 nameTranslationOf 已不再回退扫 `dlname:`
+  // 前缀键（与 findCacheByStem 口径对齐、消跨档串味），所以下载文件名贴名必须走这条。
+  const dlNameCacheOf = typeof opts.dlNameCacheOf === 'function' ? opts.dlNameCacheOf : null;
   // 0.18：状态层「同值异义」（名字==版本）集合，与 index.js 共用同一份判据
   const isMetadataValue = typeof opts.isMetadataValue === 'function' ? opts.isMetadataValue : null;
   // 出厂固定词/短语表（F-019-36，index.js 从 domCache.seed.json 筛出后注入）：
@@ -249,7 +350,13 @@ function startDomTranslator(opts) {
   // 取证：Vortex 2.9 前端包里搜不到任何 note-panel / summary-bar / preview-strip 这类
   // 容器类名（命中的全是 AWS/markdown 的无关字符串），即这三个在现实里基本不命中，
   // 去掉它们不会让任何真实页面少翻一个字 —— 纯粹是拆掉一个没用的定时炸弹。
-  const CONTENT_TEXT_SEL = '[class*="changelog"],[class*="description"],[class*="markdown"],[class*="readme"]';
+  // F-022-04 实修（2026-12-08）：`[class*="prose"]` 也加进来 —— 简介容器
+  // `nxm-prose nxm-prose-bbcode` 里的外链全是 Nexus 站内/站外 URL（比如
+  // `Special thanks to … <a>https://www.nexusmods.com/...`），点开就是跳转，不是
+  // React 绑了 onClick 的控件；从严判死只会把一段话拆成碎片、且留一堆英文
+  // （诊断日志 `degrade:unsafe` where=li 实证）。`nxm-prose-compare` 那类对比滑块
+  // 里的 `<input type=range>` 仍会被 UNSAFE_SEL 拦住，不受这条放宽影响。
+  const CONTENT_TEXT_SEL = '[class*="changelog"],[class*="description"],[class*="markdown"],[class*="readme"],[class*="prose"]';
 
   const ATTRS = ['title', 'placeholder', 'aria-label'];
   const MAX_LEN = 3000;   // 单个翻译单元上限；超过则切分成多片（见 splitUnit）
@@ -270,8 +377,19 @@ function startDomTranslator(opts) {
   // 只有这些「内容容器」里的块才允许整块重建 DOM。
   // 其它地方（设置页、列表、卡片，都是 React 高频重渲染的区域）一律只改文本节点，
   // 绝不删节点 —— 否则 React 下次 insertBefore 找不到它记得的节点就整页崩
+  //
+  // F-022-04 实修（2026-12-08，证据来自常驻诊断 `dom skip reasons`）：
+  // 模组详情的简介/说明容器是 `nxm-prose nxm-prose-bbcode`（2.12 asar 实证）——
+  // 它原先不在这张表里，于是两道闸门同时把它挡在门外，用户看到「简介整段英文」：
+  //   ① `!isContentBox(el) && el.children.length > 12 → 'nodelevel'`：BBCode 简介里
+  //      `<br>`/`<img>`/`<a>` 一堆，子元素轻松过 12 → 整块拒翻（诊断日志 `degrade:many-children`
+  //      where=div.nxm-prose.nxm-prose-bbcode）；
+  //   ② 简介里的外链（`https://www.nexusmods.com/...`）让 `canBlockReplace` 从严判死
+  //      （`degrade:unsafe` where=li）→ 只能退回节点级，于是一段话被拆成一堆碎片。
+  // 列入内容区后：整块序列化送翻、回填一次完成，链接只是外链（点开就是浏览器跳转），
+  // 不存在「重建 DOM 把 React 的 onClick 节点换掉」的风险 —— 与 changelog 同一类。
   const CONTENT_SEL = '[class*="changelog"],[class*="description"],[class*="markdown"],[class*="readme"],' +
-    '[class*="install"],[class*="note"],[class*="summary"],[class*="tooltip"],[class*="preview"],' +
+    '[class*="prose"],[class*="install"],[class*="note"],[class*="summary"],[class*="tooltip"],[class*="preview"],' +
     '[class*="modal"],[class*="dialog"],[class*="notification"],[class*="toast"]';
 
   // ── 本地静态词典：整包词条 + 固定术语，命中即换，0 次模型调用、0 token ──
@@ -355,6 +473,101 @@ function startDomTranslator(opts) {
     const out = Object.assign({}, meta);
     if (folded > 0) out.repeat = folded;
     log('warn', 'dom batch detail', out);
+  }
+
+  // ── 「为什么跳过」常驻诊断（2026-12-08 用户批准：可以一直留着）──────────────
+  // 症状：界面上某段还是英文，日志里**什么都没有** —— 因为它压根没送翻，而是在某道
+  // 闸门静默 return 了（长度/噪声/半句/名字闸门/不能整块重建/失败冷却…）。
+  // 这个通道专门回答「是哪道闸门、样本长什么样」，一条日志就能定案，不用再靠猜。
+  // 三条硬约束：
+  //   1) 纯观测：不送入队、不送模型、不写缓存、不改任何判定结果（只读字符串/元素）；
+  //   2) 限流：每 8 秒汇总一条，每条原因最多留 3 个样本 + 2 个元素形态，永不刷屏；
+  //   3) 常驻：不是临时探针（用户明确要求留着），出问题随时看 translator.log；
+  //      `cfg.skipDiag === false` 可关，默认开。
+  const SKIP_WINDOW_MS = 8000;
+  const SKIP_SAMPLES = 3;
+  let skipStats = {};            // kind -> reason -> { n, samples:[], where:[] }
+  let skipTimer = null;
+  function skipDiagOn() { return !(cfg && cfg.skipDiag === false); }
+
+  /** 元素形态（只取 tag + 前两个 class）：定位「是哪个容器」比文字更有用 */
+  function descOf(el) {
+    try {
+      if (!el || el.nodeType !== 1) return '';
+      const cls = String(el.getAttribute('class') || '').trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.');
+      const tag = String(el.tagName || '').toLowerCase();
+      return tag + (cls ? '.' + cls : '');
+    } catch (e) { return ''; }
+  }
+
+  /** 记一次「跳过」。kind：text / block / node / attr / unit。绝不能抛。 */
+  function noteSkip(kind, reason, sample, el) {
+    if (!skipDiagOn()) return;
+    try {
+      let bucket = skipStats[kind];
+      if (!bucket) { bucket = {}; skipStats[kind] = bucket; }
+      const key = String(reason || 'unknown').slice(0, 40);
+      let row = bucket[key];
+      if (!row) { row = { n: 0, samples: [], where: [] }; bucket[key] = row; }
+      row.n += 1;
+      const s = String(sample == null ? '' : sample).replace(/\s+/g, ' ').trim().slice(0, 90);
+      if (s && row.samples.length < SKIP_SAMPLES && row.samples.indexOf(s) < 0) row.samples.push(s);
+      const w = descOf(el);
+      if (w && row.where.length < 2 && row.where.indexOf(w) < 0) row.where.push(w);
+      if (!skipTimer) {
+        skipTimer = setTimeout(flushSkipStats, SKIP_WINDOW_MS);
+        // Electron 里定时器会把进程钉住不退；诊断不该有这种副作用
+        if (skipTimer && typeof skipTimer.unref === 'function') skipTimer.unref();
+      }
+    } catch (e) { /* 诊断失败绝不影响翻译 */ }
+  }
+
+  /** 哪些 reason 属于「正常现象」——不写日志（整窗全是这些时一个字都不写）。
+   *  这条通道要**常驻**，就必须在页面空闲时闭嘴：未过滤时实测每 8 秒 n≈1900、
+   *  一行 3~4KB，一小时能把 translator.log 轮转掉一遍，真信号反而被埋掉
+   *  （2026-12-08 首次上线后的日志体量实证）。
+   *  判据：文本已经是中文 / 是代码块 / 是点名保留英文 / 是纯数字或非拉丁文字 → 无害。 */
+  function skipBenign(reason) {
+    const r = String(reason);
+    if (r.endsWith('has-cjk')) return true;          // 已经是中文（最多是「中英混排」，另有守卫）
+    if (r.endsWith('no-letters')) return true;       // 纯数字 / 韩文日文（拉丁判据本来就不认）
+    if (r.endsWith(':size')) return true;            // 太短："0"、"浏览"
+    if (r === 'keep' || r === 'skiptag' || r === 'rawtag' || r === 'zhskip') return true;
+    if (r === 'username' || r === 'name-known') return true;   // 作者名/已知名字：另有 name miss 通道
+    if (r.startsWith('noise:')) return skipBenignNoise(r.slice(6));
+    const m = r.match(/(?:^|:)noise:([^:]+)$/);      // unit:noise:xxx / trans:noise:xxx
+    if (m) return skipBenignNoise(m[1]);
+    return false;
+  }
+
+  /** noise 子标签里哪些算「设计上就该跳过」（见 skipBenign 注释） */
+  function skipBenignNoise(tag) {
+    return ['meta-value', 'hex-color', 'version', 'version-name', 'size', 'speed', 'digits',
+      'symbols', 'kebab', 'css', 'url', 'path'].indexOf(String(tag)) >= 0;
+  }
+
+  /** 汇总一条：`dom skip reasons` —— 每个 kind/reason 带计数与样本，然后清零重新计。
+   *  只报「非正常跳过」（`n`）；无害跳过的次数折进 `q`（用来确认通道还活着）。 */
+  function flushSkipStats() {
+    skipTimer = null;
+    try {
+      const kinds = Object.keys(skipStats);
+      if (!kinds.length) return;
+      const by = {};
+      let n = 0, q = 0;
+      for (const k of kinds) {
+        const reasons = skipStats[k];
+        const dump = {};
+        for (const r of Object.keys(reasons)) {
+          const row = reasons[r];
+          if (skipBenign(r)) { q += row.n; continue; }
+          dump[r] = row; n += row.n;
+        }
+        if (Object.keys(dump).length) by[k] = dump;
+      }
+      skipStats = {};
+      if (n > 0) log('info', 'dom skip reasons', { sec: SKIP_WINDOW_MS / 1000, n, q, by });
+    } catch (e) { /* ignore */ }
   }
 
   let flushTimer = null;
@@ -558,49 +771,68 @@ function startDomTranslator(opts) {
     return RE.test(label) || (label.length <= 12 && /(版本|Version|Ver\.)/i.test(label));
   }
 
-  function isNoise(s) {
+  /** 噪声分类（**唯一实现**）：返回命中的分支标签，'' = 不是噪声。
+   *  原先是 `isNoise(s)` 直接返 true/false。为了让「为什么跳过」诊断能报出「被哪条
+   *  噪声规则吃掉」（版本号？驼峰专名？压缩包剥不出骨架？），改成返回标签，
+   *  isNoise 退化成一层薄包装 —— 判据仍然只有这一份，不存在两处漂移。
+   *  ★ 标签只进日志，不参与任何逻辑分支；判定一律走 isNoise。 */
+  function noiseWhy(s) {
     // 0.18：状态层已判「这段值同时是版本字段」→ 一律不送模型、不写 domCache
-    if (typeof isMetadataValue === 'function' && isMetadataValue(s)) return true;
-    if (/^#[0-9a-f]{3,8}$/i.test(s)) return true;
-    if (/^[vV]?\d+(\.\d+)+([-a-z0-9.]*)?$/i.test(s)) return true;
+    if (typeof isMetadataValue === 'function' && isMetadataValue(s)) return 'meta-value';
+    if (/^#[0-9a-f]{3,8}$/i.test(s)) return 'hex-color';
+    if (/^[vV]?\d+(\.\d+)+([-a-z0-9.]*)?$/i.test(s)) return 'version';
     // 版本名（`Alpha2` / `Beta 1` / `RC3` / `Build 42`）必须一起跳过。
     // 真机实证 2026-11-06：剑星模组列表的「版本」列显示 `Alpha2`，被当成界面文案送翻，
     // 而同一批里还有一条更新日志 `APIs now return native…`，模型把那条的译文串了过来，
     // 版本列显示成「Alpha2版本中，现在的API接口会返回原生格式的数据。」整句话。
     // 上面那条 `^[vV]?\d+` 只认数字开头，`Alpha2` 以字母开头所以漏了。
     // 版本列是每行都有的高频短文本，送翻价值为零、串味代价极高 → 直接跳过。
-    if (/^(alpha|beta|rc|pre|preview|build|hotfix|patch|update|rev)[\s._-]*\d+([.\d]*)?$/i.test(s)) return true;
-    if (/^\d+(\.\d+)?\s?(B|KB|MB|GB|TB|KiB|MiB|GiB)$/i.test(s)) return true;
+    if (/^(alpha|beta|rc|pre|preview|build|hotfix|patch|update|rev)[\s._-]*\d+([.\d]*)?$/i.test(s)) return 'version-name';
+    if (/^\d+(\.\d+)?\s?(B|KB|MB|GB|TB|KiB|MiB|GiB)$/i.test(s)) return 'size';
     // 下载速度 / 进度百分比这类动态数值：每刷新一次就是一个新串（"384 KB/s"），
     // 而且常被拼成一坨（实测 "384 KB/s640 KB/s896 KB/s"）。翻不出任何东西，还会
     // 不停产生新词条、失败后反复重试，白烧调用。整体只由「数字+单位+%/s」构成才算噪声。
-    if (/^(\s*\d[\d.,]*\s*(B|KB|MB|GB|TB|KiB|MiB|GiB)?\s*(\/s|%)?\s*)+$/i.test(s)) return true;
-    if (/^\d+$/.test(s)) return true;
-    if (/^[\d\s.,:%+\-–—/()]+$/.test(s)) return true;
-    if (/^[a-z][a-z0-9]*(-[a-z0-9]+)+$/.test(s) && !/[A-Z]/.test(s)) return true;
-    if (/^(--|var\()/.test(s)) return true;
-    if (/^(https?:|www\.)/i.test(s)) return true;
-    if (/^[A-Za-z]:[\\/]/.test(s)) return true;
+    if (/^(\s*\d[\d.,]*\s*(B|KB|MB|GB|TB|KiB|MiB|GiB)?\s*(\/s|%)?\s*)+$/i.test(s)) return 'speed';
+    if (/^\d+$/.test(s)) return 'digits';
+    if (/^[\d\s.,:%+\-–—/()]+$/.test(s)) return 'symbols';
+    if (/^[a-z][a-z0-9]*(-[a-z0-9]+)+$/.test(s) && !/[A-Z]/.test(s)) return 'kebab';
+    if (/^(--|var\()/.test(s)) return 'css';
+    if (/^(https?:|www\.)/i.test(s)) return 'url';
+    if (/^[A-Za-z]:[\\/]/.test(s)) return 'path';
     // 日期戳 / 压缩包后缀：以前一律当噪音丢掉。但下载页整行就是这个形态
     //   `Stellar Blade Vortex Extension 1.0.4 1.0.8-2025-10-19T15-42-60E1a5f8f9.zip`
     // → 整串被吞、一条都不翻（用户实测：下载列表全英文）。
     // 改成「能剥出名字骨架就放行」，由 handleFileNameNode 剥尾查短名译文（零模型）；
     // 剥不出骨架（`1.2.3.zip`、纯 hash）仍然当噪音。
-    if (/\d\d\d\d-\d\d-\d\dT|\.(zip|7z|rar)$/i.test(s)) return !fileStemOf(s);
-    if (!/\s/.test(s) && /^[A-Z]{2,}[a-z]/.test(s)) return true;      // REFramework 类驼峰专名
-    if (!/\s/.test(s) && /^[a-z]{1,6}[A-Z]{2,}/.test(s)) return true;  // inZOI 这类小写开头的专名
-    if (!/\s/.test(s) && s.length < 16 && /^(?=.*\d)[a-z0-9]+$/.test(s)) return true;
+    if (/\d\d\d\d-\d\d-\d\dT|\.(zip|7z|rar)$/i.test(s)) return fileStemOf(s) ? '' : 'archive';
+    if (!/\s/.test(s) && /^[A-Z]{2,}[a-z]/.test(s)) return 'camel';       // REFramework 类驼峰专名
+    if (!/\s/.test(s) && /^[a-z]{1,6}[A-Z]{2,}/.test(s)) return 'camel-lower';  // inZOI 这类小写开头的专名
+    if (!/\s/.test(s) && s.length < 16 && /^(?=.*\d)[a-z0-9]+$/.test(s)) return 'id-short';
     // 全小写无空格长串 = 内部标识符（witcher3menumodroot 18 字符实测）。
     // configurations 只有 14 → 不拦；带空格的普通短语（mod skill slot pages）不拦。
-    if (!/\s/.test(s) && s.length >= 16 && /^[a-z0-9]+$/.test(s)) return true;
-    return false;
+    if (!/\s/.test(s) && s.length >= 16 && /^[a-z0-9]+$/.test(s)) return 'id-long';
+    return '';
   }
+
+  /** 是不是「不该翻的噪声」。唯一判据仍然只有 noiseWhy 一份，这里只做布尔化。 */
+  function isNoise(s) {
+    return noiseWhy(s) !== '';
+  }
+
+  /** 上一次 isTranslatable 判死的原因（**诊断专用侧信道**）：只被日志读，
+   *  不参与任何分支判断。调用方约定：调用完立刻读，中间不得再调一次（单线程无 await，
+   *  这条约定是成立的；processLongBlock 逐片循环时每片自己读）。 */
+  let transWhy = '';
+  const notTrans = (why) => { transWhy = why; return false; };
 
   /** 节点级（纯文本）是否值得送翻 */
   function isTranslatable(s, el) {
-    if (s.length < 3 || s.length > MAX_LEN) return false;
-    if (CJK.test(s)) return false;
-    if (isNoise(s)) return false;
+    transWhy = '';
+    if (s.length < 3 || s.length > MAX_LEN) return notTrans('size');
+    // F-022-53：旧写法 `CJK.test(s)` 会把「日文（汉字+假名）」当成已是中文直接判死。
+    if (looksChinese(s)) return notTrans('has-cjk');
+    const nz = noiseWhy(s);
+    if (nz) return notTrans('noise:' + nz);
     // 句子碎片：富文本把一句话拆成 with / Added / Fixed 这种单词，单独送翻既翻不出东西
     // 又会让整批失败（模型对着没有上下文的单词只会照抄）→ 判断依据：它只是父块里的一小段
     if (!/\s/.test(s) && s.length <= 12 && /^[A-Za-z]+$/.test(s) && el) {
@@ -614,33 +846,145 @@ function startDomTranslator(opts) {
       if (!ctl) {
         const box = el.parentElement;
         const whole = box ? (box.textContent || '').trim() : '';
-        if (whole.length > s.length + 4) return false;
+        if (whole.length > s.length + 4) {
+          // F-022-61（2026-12-08 真机死锁）：块级被降级（`degrade:unsafe` /
+          // `degrade:many-children` / 贴不进去）时，**节点级是最后一条路**。这里再把
+          // 实词拦掉，这块就永久英文，而且每轮重扫都要重判一次。真机实证：
+          // `<strong>Installation</strong>`、`<strong>Credits</strong>`、
+          // `<strong>smoothly</strong>` 一直被这条拦住，日志每轮刷
+          // `trans:word-fragment`，界面上一个都没翻出来。
+          // 这条规则的本意只是防「更新日志被拆成 with / Added / Fixed 这种句子碎片」——
+          // 那是**虚词**。所以只放行「单个实词」：不含空白、长度 ≥3、
+          // 不在裸虚词表（DANGLING_WORDS）里。含空白的多词片段照旧拦。
+          const single = !/\s/.test(s) && s.length >= 3 && !DANGLING_WORDS.test(s);
+          if (!single) return notTrans('word-fragment');
+        }
       }
     }
     // 首字符白名单：以前要求必须是 ASCII 字母或括号，结果 `· Added support…`、
     // `1. Fixed crash`、`- 新增难度` 这类 bullet 行整行被跳过，更新日志一片英文。
-    // 改成「至少含 2 个连续英文字母」就行，纯符号/纯数字/路径交给 isNoise 和下面的字符占比。
-    if (!/[A-Za-z]{2,}/.test(s)) return false;
+    // 现在「至少含 2 个连续英文字母，或含任意非拉丁文字（韩/日/俄/泰/阿…）」都放行，
+    // 纯符号/纯数字/路径交给 isNoise 和下面的字符占比。
+    if (!hasLetters(s)) return notTrans('no-letters');
+    // F-022-63：蛇形标识符保留原文（节点级入口，与 okUnit 同一判据）
+    if (looksLikeIdentifier(s)) return notTrans('identifier');
     let ok = 0, total = 0;
     for (const ch of s) {
+      // F-022-53：任何文字系统的字母/数字/组合附标都算「可译内容」（泰文/印地文的元音符号是 \p{M}）。
+      // 旧白名单只认 ASCII 字符，于是越南文的拉丁变音（`cơ thể`）、西里尔、假名、谚文
+      // 全被判成「一片符号」，占比永远过不了 0.85。
+      if (/[\p{L}\p{N}\p{M}]/u.test(ch)) { total++; ok++; continue; }
       const cp = ch.codePointAt(0);
-      if (cp > 0x2fff || cp === 0xfe0f || cp === 0x200d) continue;
+      if (cp > 0x2fff || cp === 0xfe0f || cp === 0x200d) continue;   // emoji/符号区不计入
       total++;
-      if (/[A-Za-z0-9 ,.\-':&()%!?/\[\]{}"»«#+_…—–''"“”]/.test(ch)) ok++;
+      if (/[ ,.\-':&()%!?/\[\]{}"»«#+_…—–''"“”]/.test(ch)) ok++;
     }
-    return total > 0 && ok / total > 0.85;
+    return (total > 0 && ok / total > 0.85) || notTrans('char-ratio');
   }
 
   /** 段落单元（可能带 <iN> / {{N}}）是否值得送翻 */
+  let unitWhy = '';   // 同 isTranslatable 的 transWhy：诊断侧信道，只被日志读
+  /** 是不是已知作品名（`gamenames.json` 763 条，经 termExact 精确表）。
+   *  F-022-60：作品名整串就是完整语义，不存在「半句」。 */
+  function isKnownGameName(s) {
+    if (!termExact || !termExact.size) return false;
+    const k = normText(s).toLowerCase();
+    if (!k) return false;
+    return termExact.has(k);
+  }
+
+  /** F-022-70（2026-12-08 真机）：`pack.json` 里 13 条词条用 `{{game}}` 占位，
+   *  填进去的是 Vortex 的游戏显示名（英文），**不会再走 gamenames.json**。
+   *  于是整串变成「发现并安装 Stellar Blade 的模组。」—— 含中文 → okUnit 判死
+   *  （unitWhy='has-cjk'）→ 永远不送模型、也不在词库里 → 永久停在半中半英。
+   *  这里就地换成中文游戏名，**不送模型**；换成功即收工。 */
+  let RE_GAME_RESIDUAL = null;
+  function gameResidualRe() {
+    if (RE_GAME_RESIDUAL !== null) return RE_GAME_RESIDUAL;
+    const cands = [];
+    if (termExact && termExact.size) {
+      for (const [k, v] of termExact) {
+        if (!k || !v || v === k) continue;
+        // 只收长名字：`blood` / `rage` 这类短词会把普通英文吃掉（实测 RE_Kenshi → RE_剑士）
+        if (k.length < 6) continue;
+        cands.push(k);
+      }
+    }
+    cands.sort((a, b) => b.length - a.length);
+    RE_GAME_RESIDUAL = cands.length
+      ? new RegExp('(^|[^A-Za-z0-9_-])(' +
+          cands.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
+          ')($|[^A-Za-z0-9_-])', 'gi')
+      : false;
+    return RE_GAME_RESIDUAL;
+  }
+
+  /** 把块内文本节点里残留的英文游戏名换成中文，返回改动节点数。逐节点写，不整块覆盖。 */
+  function fixGameNameResidual(el) {
+    const re = gameResidualRe();
+    if (!re || !el || !termExact) return 0;
+    const nodes = [];
+    try {
+      if (el.nodeType === 3) nodes.push(el);
+      else if (el.nodeType === 1) {
+        const w = document.createTreeWalker(el, 4 /* SHOW_TEXT */, null, false);
+        let t;
+        while ((t = w.nextNode())) nodes.push(t);
+      }
+    } catch (e) { return 0; }
+    // F-022-70b（2026-12-08 真机）：**整块级幂等守卫**。
+    //   病根：本函数只保证「单个文本节点内不重复」，不保证「整块不重复」。这块每 8 秒
+    //   被重扫一遍，只要还有残留英文名就会再换一次 → 真机抓到 `边缘世界 边缘世界 …×17`
+    //   （degrade:unsafe-long）与 `边缘世界 RimWorld`、`边缘世界 边缘世界 RimWorld` 这种
+    //   中间态，屏幕上是同一段名字重复一大片。
+    //   判据：整块（所有文本节点拼起来）里已经出现过某个中文译名 → 该游戏名视为已本地化，
+    //   一律不碰。副作用是幂等：第一轮替换后块里就有了译名，之后每轮都返回 0。
+    //   代价（可接受）：块里本来就中英并列的（`剑星 Stellar Blade`）保持原样 ——
+    //   改它会变成「剑星 剑星」，比留着英文更糟。
+    let wholeText = '';
+    try { for (const t of nodes) wholeText += (t.nodeValue || ''); } catch (e) { wholeText = ''; }
+    let n = 0;
+    for (const t of nodes) {
+      const v = t.nodeValue || '';
+      if (!v || !CJK.test(v)) continue;     // 纯英文块交给正常翻译通道
+      re.lastIndex = 0;
+      const nv = v.replace(re, (m, pre, hit, post, offset, whole) => {
+        const zh = termExact.get(String(hit).toLowerCase());
+        if (!zh || zh === hit) return m;
+        // 整块已含该译名 → 已本地化过，不再插（幂等的唯一来源）
+        if (wholeText.indexOf(zh) >= 0) return m;
+        // 后面紧跟着同一个中文译名 → 跳过（否则「Stellaris 群星攻略」会变成「群星 群星攻略」）
+        const after = String(whole).slice(offset + m.length).replace(/^\s+/, '');
+        if (after.indexOf(zh) === 0) return m;
+        return pre + zh + post;
+      });
+      if (nv !== v) {
+        const wasWriting = writing;
+        writing = true;
+        try { t.nodeValue = nv; } finally { writing = wasWriting; }
+        n++;
+      }
+    }
+    return n;
+  }
+
   function okUnit(s) {
-    if (!s || s.length < 2 || s.length > MAX_LEN) return false;
-    if (CJK.test(s)) return false;
+    if (!s || s.length < 2 || s.length > MAX_LEN) { unitWhy = 'size'; return false; }
+    // F-022-53：同 isTranslatable —— 含假名/谚文的日文、韩文不算「已是中文」。
+    if (looksChinese(s)) { unitWhy = 'has-cjk'; return false; }
     const plain = s.replace(/<\/?i\d+>/g, ' ').replace(/\{\{\d+\}\}/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!plain || !/[A-Za-z]{2,}/.test(plain)) return false;
-    if (isNoise(plain)) return false;
+    if (!plain || !hasLetters(plain)) { unitWhy = 'no-letters'; return false; }
+    const nz = noiseWhy(plain);
+    if (nz) { unitWhy = 'noise:' + nz; return false; }
     // P1-1：悬挂括号 / 裸虚词结尾的半句不入队（React 撕裂中间态）
-    if (isHalfSentence(plain)) return false;
-    if (!/[A-Za-z]{2,}/.test(plain)) return false;
+    // F-022-63：蛇形标识符同样不入队（块级入口，与 isTranslatable 同一判据）
+    if (looksLikeIdentifier(s)) { unitWhy = 'identifier'; return false; }
+    // F-022-60（2026-12-08 真机实证）：裸虚词判据会误伤**以虚词结尾的作品名** ——
+    // `Ready or Not`（严阵以待）末词 `Not` 命中 DANGLING_WORDS，于是永久
+    // `unit:half-sentence`，每轮重扫还白记一次日志，界面上永远是英文。
+    // 已知作品名先放行：整串是完整语义，不可能是半句。
+    if (isHalfSentence(plain) && !isKnownGameName(plain)) { unitWhy = 'half-sentence'; return false; }
+    unitWhy = '';
     return true;
   }
 
@@ -682,6 +1026,20 @@ function startDomTranslator(opts) {
     [/^(\d[\d,]*)\s+of\s+(\d[\d,]*)$/, (m) => `第 ${m[1]} / 共 ${m[2]}`],
     [/^(\d[\d,]*)\s+selected\.?$/i, (m) => `已选中 ${m[1]} 项`],
     [/^(\d[\d,]*)\s+items?\s+selected\.?$/i, (m) => `已选中 ${m[1]} 项`],
+    // ── Browse 页动态文案（2.12 browse_nexus 真机抓取，2026-12-08 flag 放量后首轮）──
+    // 计数类：`21 results` / `1 result`；Vortex 用 numeral 格式化，会出现千位逗号 `1,024 results`
+    [/^([\d,]+)\s+results?\.?$/i, (m) => `${m[1]} 个结果`],
+    // 分页 aria-label：`Go to page 16`（`Jump to page` 是纯文本标签，走词库）
+    [/^Go to page\s+(\d+)$/i, (m) => `前往第 ${m[1]} 页`],
+    // 图库前后对比图：`Image 4 of 4, a before and after comparison`
+    [/^Image\s+(\d+)\s+of\s+(\d+),?\s*a before and after comparison\.?$/i,
+      (m) => `第 ${m[1]} 张，共 ${m[2]} 张：前后对比`],
+    // 版本提示：`Vortex 2.12.0 is up to date`（真机 failCache 里挂过 3 次，永久失败名单）
+    [/^Vortex\s+([\d][\d.]*\S*)\s+is up to date\.?$/i, (m) => `Vortex ${m[1]} 已是最新版本`],
+    // 对比滑块的 aria-valuetext：`40% before, 60% after`
+    [/^(\d+)%\s*before,\s*(\d+)%\s*after$/i, (m) => `前 ${m[1]}%，后 ${m[2]}%`],
+    // 界面缩放选项：`100% (Default)`
+    [/^(\d+)%\s*\(Default\)$/i, (m) => `${m[1]}%（默认值）`],
   ];
   function patternHit(s) {
     const t = normText(String(s).replace(/<\/?i\d+>/g, '').replace(/\{\{\d+\}\}/g, ''));
@@ -698,6 +1056,32 @@ function startDomTranslator(opts) {
       if (out && CJK.test(out)) return out;
     }
     return null;
+  }
+
+  /** F-022-39（0.22）：整串只是一段名字的纯伪标签片段（`<i1>Majordomo</i1>`），
+   *  译文一律走名字链（`dlNameCacheOf`：先 `dlname:` 命名空间，未中再单向借模组裸键），
+   *  不再用 DOM 链自己那份 domCache 值。
+   *  病根：同一条英文被两条链各翻一遍 —— 下载行写 `cache.json` 的 `dlname:` 键、
+   *  详情的行内链接片段写 `domCache.json` 的 `<i1>` 键，屏幕上就是两个名字
+   *  （`Majordomo`：下载行「大管家」/ 详情「总管」，另有 4 组空格与词序不同）。
+   *  只认「整串 = 一个伪标签 + 一段不含标签/占位符的内文」；句子型、多标签型的片段
+   *  一律不碰（`{{2}}`、嵌套 `<i2>` 都在排除集里）。快照 58 条纯包裹键实测只有 5 条
+   *  能拿到名字链译文、且正是这 5 组串味，其余 53 条原样落回 `cache[t]`。 */
+  function nameChainOfWrapper(t) {
+    // 正则写在函数体内：测试沙箱按函数名整段切源码，引用闭包级常量会 ReferenceError
+    const m = /^<i\d+>\s*([^<>{}]{2,120}?)\s*<\/i\d+>$/.exec(String(t == null ? '' : t));
+    if (!m) return null;
+    if (!dlNameCacheOf) return null;
+    const inner = m[1].trim();
+    if (!inner) return null;
+    let zh = null;
+    try { zh = dlNameCacheOf(inner); } catch (e) { zh = null; }
+    if (!zh || zh === inner || !CJK.test(zh)) return null;
+    // 伪标签原样保留：开头取到第一个 '>'、结尾从最后一个 '<' 起，中间的标签 id 不动
+    const gt = t.indexOf('>') + 1;
+    const lt = t.lastIndexOf('<');
+    if (gt <= 0 || lt <= gt) return null;
+    return t.slice(0, gt) + zh + t.slice(lt);
   }
 
   function lookup(t) {
@@ -722,6 +1106,9 @@ function startDomTranslator(opts) {
     // 一短路就整条查不到、退回英文。
     const nth = lexNorm.get(normText(t));
     if (nth && nth !== t) return nth;
+    // F-022-39（0.22）：纯包裹的名字片段以名字链为准，压住 domCache 里那份另翻的译文
+    const nzWrap = nameChainOfWrapper(t);
+    if (nzWrap) return nzWrap;
     const c = cache[t];
     if (c && c !== t) return c;
     // 出厂固定词/短语（F-019-36）—— **排在 cache（domCache.json）之后，当最后的兜底**。
@@ -1024,6 +1411,15 @@ function startDomTranslator(opts) {
     try { return !!(el.closest && el.closest(CONTENT_SEL)); } catch (e) { return false; }
   }
 
+  /** F-022-68（0.22）：原地回填失败时**允许整块重建**的容器 —— 比 isContentBox 窄。
+   *  只认 changelog / description / markdown / readme / prose 这五类**纯展示文本**；
+   *  CONTENT_SEL 里的 modal / toast / tooltip 一律不许 —— 那里面有按钮和输入框，
+   *  整棵 removeChild 重建会把它们一起带走（审计 P0-2 的实测形态）。
+   *  判据刻意与 CONTENT_TEXT_SEL 同源：那个常量本来就是「这里放宽链接」的口径。 */
+  function isRebuildSafeBox(el) {
+    try { return !!(el.closest && el.closest(CONTENT_TEXT_SEL)); } catch (e) { return false; }
+  }
+
   /** 超长块切分：按句子切（不切断伪标签与占位符），保证每片的 <iN> 配对完整
    *  关键点：一个块往往只有一个超长文本节点，光按「标签之间」切切不开，
    *  必须在文本内部按句末标点继续切，否则整段还是原封不动送出去（必被截断） */
@@ -1112,10 +1508,21 @@ function startDomTranslator(opts) {
         scheduleSave();
         return true;
       }
-      // 有槽位却贴不进去（模型没按伪标签格式回 / 结构与序列化时对不齐）→ 宁可不贴。
+      // 有槽位却贴不进去（模型没按伪标签格式回 / 结构与序列化时对不齐）→ 默认宁可不贴。
       // restore() 是整棵 removeChild + innerHTML 重建，模型往返期间 React 插进来的
       // 按钮/输入框会连棵消失，节点引用也全被换掉 —— 审计 P0-2 实测形态。
-      return false;
+      //
+      // F-022-68（0.22 真机实证 2026-12-08）：**纯展示容器要例外**。
+      // 实证块：简介正文 2716 字符 = 134 token / 70 个文本槽位 / 64 个占位符，
+      // 模型把 70 段压成一整段 → applyInPlace 逐槽位比 k 必然对不上。
+      // 旧代码在这里直接 return false，整块于是降级成「一个文本节点一条」——
+      // 这才是用户看到的「碎片化」。**切片救不了**：实测 splitUnit 800/500/300
+      // 分别只切 3/5/8 片，每片仍剩约 20~30 个槽位；真要逐槽对齐得切 35~70 片，
+      // 额度不可接受。故对 changelog/description/markdown/readme/prose 放宽：
+      // 允许落下去走整块重建，一次请求把整段翻完（`Blood Edge` 那类一致性也跟着好）。
+      // 安全边界比 isContentBox 窄（不含 modal/toast/tooltip），且仍要过 canBlockReplace。
+      if (!isRebuildSafeBox(el) || !canBlockReplace(el)) return false;
+      noteSkip('block', 'rebuild:slot-mismatch', el.textContent || '', el);
     }
     // ② 结构对不上才重建 —— 但只在内容容器里做，且这块不能是我们不认识的 React 区域
     if (!isContentBox(el)) return false;
@@ -1199,10 +1606,10 @@ function startDomTranslator(opts) {
   let reviveBudgetAt = 0;
 
   function processBlock(el) {
-    if (!el || !el.isConnected) return false;
+    if (!el || !el.isConnected) { if (el) noteSkip('block', 'stale', el.textContent, el); return false; }
     // 多行 PRE/CODE（review4-M3）：整块折叠会把换行全吃掉，代码块直接变一行天书，
     // 根本不送翻 —— 走到这的 PRE 只可能是 walk 层没拦住的边角（如被 span 包住的 PRE）
-    if (RAW_TAGS.has(el.tagName)) return false;
+    if (RAW_TAGS.has(el.tagName)) { noteSkip('block', 'rawtag', el.textContent, el); return false; }
     if (el.getAttribute('data-zh-block') === '1') {
       // React 重渲染会把内容还原成英文，但标记还留着 → 会永久卡英文，这里摘掉重来
       const cur = el.textContent || '';
@@ -1212,7 +1619,7 @@ function startDomTranslator(opts) {
     // 内容容器以外的地方（列表行、卡片、设置页…）：只要块里挂的子元素不多，
     // 照样整块翻 —— 回填走「原地改文本」的路子，不增删节点，React 不会跟着崩。
     // 子元素特别多的容器（整片区域）才退回节点级，避免一句话把十几个控件粘在一起
-    if (!isContentBox(el) && el.children.length > 12) return 'nodelevel';
+    if (!isContentBox(el) && el.children.length > 12) { noteSkip('block', 'degrade:many-children', el.textContent, el); return 'nodelevel'; }
 
     // 已处理过且内容一字不差 → 跳过。以前只比长度：React 虚拟列表回收复用节点时，
     // 新旧文本字符数恰好相同就会被当成「同一段已处理的文本」永久跳过
@@ -1223,15 +1630,16 @@ function startDomTranslator(opts) {
     seenText.set(el, txt);
 
     const { src, map, slots } = serialize(el);
-    if (!src) return false;
+    if (!src) { noteSkip('block', 'empty', '', el); return false; }
 
     // 压缩包文件名整块（下载页行）：退回节点级，由 handleFileNameNode 剥尾贴名（零模型）。
     // 整块送模型既烧调用，还会让模型去「翻译」时间戳和 hash。
-    if (fileStemOf(src)) return 'nodelevel';
+    if (fileStemOf(src)) { noteSkip('block', 'degrade:filestem', src, el); return 'nodelevel'; }
 
     // 显式要求保持英文的名字（gamenames-keep.json）：打标记后直接走，不送翻、不记失败
     if (keepSet.has(src) || keepSet.has(normText(src))) {
       try { el.setAttribute('data-zh-key', '1'); } catch (e) { /* ignore */ }
+      noteSkip('block', 'keep', src, el);
       return false;
     }
 
@@ -1252,11 +1660,38 @@ function startDomTranslator(opts) {
       return applyUnit(el, pat, map, slots, { key: src, kind: 'pattern' }) ? true : 'nodelevel';
     }
 
-    if (!okUnit(src)) return false;
+    if (looksChinese(src) && fixGameNameResidual(el)) {
+      noteSkip('block', 'gamename-fixed', src, el);
+      return false;
+    }
+
+    if (!okUnit(src)) { noteSkip('block', 'unit:' + (unitWhy || 'unknown'), src, el); return false; }
 
     // 身份行守卫（review4-H2）：`<i1>{{2}}</i1>BigBizkit` 这种「伪标签+占位符+裸产品名」
     // 窄形态是下载页拼出来的身份行，不是可翻文本 —— 送翻必产垃圾，直接跳过
-    if (/^<i\d+>\s*\{\{\d+\}\}\s*<\/i\d+>\s*[A-Za-z0-9._-]{1,32}\s*$/.test(src)) return false;
+    if (/^<i\d+>\s*\{\{\d+\}\}\s*<\/i\d+>\s*[A-Za-z0-9._-]{1,32}\s*$/.test(src)) {
+      noteSkip('block', 'identity-row', src, el);
+      return false;
+    }
+
+    // Browse Collections 作者名守卫（F-022-11，2026-11-21 真机取证；同日复审收紧）：
+    // Author 组件是 `<span className="truncate">{name}</span>`（头像 Image alt=""），
+    // 没有 author/uploader class → handleAuthor 的前缀+祖先两道都命不中，纯用户名被当正文
+    // 送翻。真机证据：domCache 5 条被误翻（MarkMedia→标记媒体、EroContent→成人内容）、
+    // failCache 69 条作者名白烧请求。序列化形态固定为
+    //   <i1><i2>{{3}}<i4>…</i4></i2><iN>NAME</iN></i1>
+    // （{{3}}=头像 img，中间只允许空 <iN>=图标/边框，不允许任何正文），命中即整节点跳过。
+    // 复审收紧原因：旧写法少一个占位符右大括号，且 [\s\S]*? 可吞掉合法正文，
+    // 6/6 合法正文被误 BLOCKED。新写法固定三层骨架，并只放行中间的空伪标签层。
+    // 离线验证：真机 domCache 378/failCache 96 全量跑，命中 5/69 全是作者，正文误伤 0；
+    // 正样本 4/4 拦，合法正文 6/6 放行（脚本在 D:\测试临时文件夹\vortex-browse-extract\）。
+    const browseAuthorMatch = src.match(/^<(i\d+)><(i\d+)>\{\{\d+\}\}([\s\S]*?)<\/\2><(i\d+)>[A-Za-z0-9._-]{1,40}<\/\4><\/\1>$/);
+    if (browseAuthorMatch) {
+      let authorMid = browseAuthorMatch[3].replace(/\s+/g, '');
+      let authorPrev;
+      do { authorPrev = authorMid; authorMid = authorMid.replace(/<i\d+><\/i\d+>/g, ''); } while (authorMid !== authorPrev);
+      if (authorMid === '') { noteSkip('block', 'author-row', src, el); return false; }
+    }
 
     // 词库优先（0 token）。块级串带伪标签时，词库里存的往往是纯文本原文
     // （更新日志/简介都是这样）→ 去掉标签再查一次，命中就直接换，不调模型
@@ -1272,25 +1707,39 @@ function startDomTranslator(opts) {
     }
     // 命中词库/缓存就立刻换。换不上（例如整块被一个 span 包住、译文只是纯文本）
     // 时若有内联子元素，就退回节点级逐段写 —— 否则这类块会永远停在英文
-    const fallback = () => (slots.length > 1 ? 'nodelevel' : false);
+    // F-022-64（2026-12-08 真机实证 `Miscellaneous` 反复 `degrade:apply-failed`）：
+    // 旧写法 `slots.length > 1 ? 'nodelevel' : false`，**单槽位的块压根不试节点级**。
+    // 而「单行内包裹 + 纯文本译文」恰恰是必然失败的那一类：
+    //   DOM 是 `<div class="nxm-pill"><span>Miscellaneous</span></div>` → 序列化成
+    //   `<i1>Miscellaneous</i1>`（1 个行内槽位），译文来自种子词库是纯文本「杂项内容」
+    //   （1 段 t），applyInPlace 逐项比 k 时会 `'i' !== 't'` 直接失败 —— 于是永久英文，
+    //   每轮重扫还重记一次日志。日志 `samples:["<i1>Miscellaneous</i1>"]` 即此形态。
+    // 现在：单槽位且是行内元素、译文不带伪标签 → 降节点级，由 handleTextNode
+    // 把译文写进那个 span 的文本节点（不增删元素，React 无感）。
+    const fallback = (zh) => {
+      if (slots.length > 1) return 'nodelevel';
+      if (slots.length === 1 && slots[0].k === 'i' && !/<i\d+>/.test(String(zh))) return 'nodelevel';
+      return false;
+    };
     if (hit) {
       // 顺序不能反（审计 P3-a）：先判这块能不能整块重建，**再**记拉锯账。
       // 反过来写的话，每次「不能重建」的块也记一次数，普通虚拟列表复用几次节点
       // 就把计数顶爆、白挨一次熔断（60 秒不贴译文）。
-      if (!canBlockReplace(el)) return 'nodelevel';
+      if (!canBlockReplace(el)) { noteSkip('block', 'degrade:unsafe', src, el); return 'nodelevel'; }
       // 拉锯熔断（块级路径）：命中缓存/词库就立刻回填，而 React 重渲染可能把译文还原成英文，
       // 于是「回填→还原→再回填」自持 —— 每轮还要全树重扫，在下载/进度这类高频重渲染界面
       // 上能把 renderer 一个核吃满（Vortex 2.9.0 更新下载实测卡死）。同一元素+同一原文
       // 反复回填超过上限就判定拉锯，打跳过标记彻底退出。
-      if (!coolIfPingPong(el, src, 'block')) return false;
+      if (!coolIfPingPong(el, src, 'block')) { noteSkip('block', 'pingpong', src, el); return false; }
       const done = applyUnit(el, hit, map, slots);
       if (done) live.hits++;
-      return done ? true : fallback();
+      else noteSkip('block', 'degrade:apply-failed', src, el);
+      return done ? true : fallback(hit);
     }
 
     // （pattern 检查已前移至 okUnit 之前 —— 见上方注释，2026-10-26）
 
-    if (!canBlockReplace(el)) return 'nodelevel';    // 危险块交给节点级
+    if (!canBlockReplace(el)) { noteSkip('block', 'degrade:unsafe', src, el); return 'nodelevel'; }    // 危险块交给节点级
     enqueue(src, el);
     return false;
   }
@@ -1300,11 +1749,11 @@ function startDomTranslator(opts) {
     // 控件保护优先于「内容容器」：以前写成 &&，等于在 changelog/description 里
     // 绕过 canBlockReplace，含按钮的长块一旦走 restore() 就会 removeChild 掉整棵子树，
     // React 记着的节点没了 —— 正是注释里写的「整页崩」。
-    if (!canBlockReplace(el)) return 'nodelevel';
+    if (!canBlockReplace(el)) { noteSkip('block', 'degrade:unsafe-long', src, el); return 'nodelevel'; }
     const plain = src.replace(/<\/?i\d+>/g, ' ').replace(/\{\{\d+\}\}/g, ' ');
-    if (!/[A-Za-z]{2,}/.test(plain)) return false;
+    if (!/[A-Za-z]{2,}/.test(plain)) { noteSkip('block', 'long:no-letters', src, el); return false; }
     const parts = splitUnit(src, PART_LEN);
-    if (parts.length < 2) return false;
+    if (parts.length < 2) { noteSkip('block', 'long:no-split', src, el); return false; }
     let all = true;
     const got = [];
     for (const p of parts) {
@@ -1315,7 +1764,10 @@ function startDomTranslator(opts) {
       // 某片已经判「不可译」或重试耗尽 → 永远等不到「全部到齐」，整段会一直英文。
       // 这时候降级成逐节点翻译，碎一点但至少有中文。
       const st = failed[p];
-      if (st === UNTRANSLATABLE || (typeof st === 'number' && st > MAX_TRY)) return 'nodelevel';
+      if (st === UNTRANSLATABLE || (typeof st === 'number' && st > MAX_TRY)) {
+        noteSkip('block', 'degrade:part-gaveup', p, el);
+        return 'nodelevel';
+      }
       all = false;
       if (cache[p] === undefined && !queueMeta.has(p) && reviveIfVisible(p, el)) {
         queue.add(p);
@@ -1323,7 +1775,7 @@ function startDomTranslator(opts) {
       }
     }
     live.queued = queue.size;
-    if (!all) return false;
+    if (!all) { noteSkip('block', 'long:pending', src, el); return false; }
     return applyUnit(el, got.join(''), map, slots, { key: src, kind: 'longblock' });
   }
 
@@ -1350,8 +1802,18 @@ function startDomTranslator(opts) {
    *  F1：`<游戏名> Vortex Extension` 是扩展显示名不是模组名（同名不同物），
    *  拦下来反而一个写者都没有（cache.json 无此键 → 不贴；prune 又删 domCache →
    *  永久英文），必须放行去送模型。 */
+  /** 「扩展显示名」豁免（F-022-28，0.22）：`<游戏名> Vortex Extension` 是扩展自己的显示名，
+   *  不是模组名 —— 它常与已装 mod 同名（签名表命中），但翻掉它等于把扩展名改成中文，
+   *  用户按名字找扩展就找不到了。原来只有 `blockedByName` 有这个豁免、`nameKnown` 没有，
+   *  于是文本路径放行、属性路径（title / aria-label 只判 nameKnown）判成「已知名字」不送模型
+   *  → 同一显示名两条口径，悬停提示与无障碍标签永远英文。
+   *  单点定义，两处共用。 */
+  function isExtDisplayName(t) {
+    return /\bvortex\s+extension$/i.test(String(t == null ? '' : t).trim());
+  }
+
   function blockedByName(t) {
-    if (/\bvortex\s+extension$/i.test(String(t == null ? '' : t).trim())) return false;
+    if (isExtDisplayName(t)) return false;
     if (!nameGate) return false;
     try { return !!nameCheck(t); } catch (e) { return false; }
   }
@@ -1373,6 +1835,9 @@ function startDomTranslator(opts) {
   /** 这段文本是不是已知模组名（processNode 的兜底：贴不上也不送模型）。
    *  同样解包 .hit：nameGate 返 {hit:null} 时 `!!` 会把整页文本都判成名字。 */
   function nameKnown(t) {
+    // F-022-28（0.22）：与 blockedByName 同口径 —— 扩展显示名不算「已知模组名」，
+    // 属性路径（title/aria-label）才会把它送翻，不再永远留英文。
+    if (isExtDisplayName(t)) return false;
     if (!nameGate) return false;
     try { const g = nameGate(t); return !!(g && g.hit); } catch (e) { return false; }
   }
@@ -1381,10 +1846,12 @@ function startDomTranslator(opts) {
    *  与词库/缓存命中共用 coolIfPingPong（拉锯熔断单一实现）。 */
   function handleNameNode(node, raw, t, el) {
     const zn = namePasteOf(t);
-    if (!zn) return false;
-    if (!coolIfPingPong(el, t, 'name')) return false;
+    // 名字闸门认得出这是模组名、cache.json 里却没有合格译文 → 这行会一直是英文，
+    // 而且不进模型（D1/D2 的既定行为）。这是「想修也无处可修」的一类，必须看得见。
+    if (!zn) { noteSkip('text', 'name-nopaste', t, el); return false; }
+    if (!coolIfPingPong(el, t, 'name')) { noteSkip('text', 'pingpong-name', t, el); return false; }
     const next = raw.replace(t, () => zn);
-    if (next === raw) return false;
+    if (next === raw) { noteSkip('text', 'name-nochange', t, el); return false; }
     writing = true; node.nodeValue = next; endWrite(); live.hits++;
     return true;
   }
@@ -1407,7 +1874,16 @@ function startDomTranslator(opts) {
     push(noNum); push(noParen); push(noNum.replace(/\s*\([^)]*\)\s*$/, ''));
     let zn = '';
     let hit = '';
-    for (const c of cands) { const v = namePasteOf(c); if (v) { zn = v; hit = c; break; } }
+    // F-022-31（0.22）：文件名通道优先走下载链查缓存（`dlname:` 命名空间，落空才单向借裸键），
+    // 落空再退回通用名贴名。kill switch 与 namePasteOf 同口径。
+    const filePasteOf = (x) => {
+      if (cfg && cfg.domWriteNames === false) return null;
+      if (dlNameCacheOf) {
+        try { const v0 = dlNameCacheOf(x); if (v0) return v0; } catch (e) { /* 退回通用路 */ }
+      }
+      return namePasteOf(x);
+    };
+    for (const c of cands) { const v = filePasteOf(c); if (v) { zn = v; hit = c; break; } }
     if (!zn) return false;
     const at = t.indexOf(hit);
     if (at < 0) return false;
@@ -1462,12 +1938,12 @@ function startDomTranslator(opts) {
         collected.add(t);
       }
     }
-    if (cache[t] !== undefined) return false;
+    if (cache[t] !== undefined) { noteSkip('node', 'cache-same', t, el); return false; }
     // 闸门说是模组名但贴不上（没有合格译文）→ 不送模型：名字由状态层队列翻译，
     // 这里送模型只会产出 domCache 垃圾（0.16.2 实录：带引号的缝合怪译文）。
-    if (nameKnown(t)) { logNameMiss(t, el); return false; }
-    if (!reviveIfVisible(t, el)) return false;
-    if (!isTranslatable(t, el)) return false;
+    if (nameKnown(t)) { logNameMiss(t, el); noteSkip('node', 'name-known', t, el); return false; }
+    if (!reviveIfVisible(t, el)) { noteSkip('node', 'retry-cool', t, el); return false; }
+    if (!isTranslatable(t, el)) { noteSkip('node', 'trans:' + (transWhy || 'unknown'), t, el); return false; }
     if (queueMeta.has(t)) return false;
     queue.add(t);
     queueMeta.set(t, { ts: Date.now(), visible: inViewport(el) });
@@ -1476,6 +1952,22 @@ function startDomTranslator(opts) {
   }
 
   /** 作者行：只翻前缀（By / Created by / Uploaded by），作者名原样保留 */
+  /** 裸用户名判据（F-022-27，0.22）。
+   *  调用前提：该节点已确认处在 author/uploader 容器里（调用方用 closest 判过），
+   *  且 `handleAuthor` 的 `created by / uploaded by / by` 前缀没命中。
+   *  这种情况下剩下的内容**就是作者名本身**，不许翻 —— 用户名是标识符不是词：
+   *  `MarkMedia` 会被译成「标记媒体」、`Beeeeeyoself` 会被译成「做你自己」，
+   *  用户点作者主页对不上（真机 domCache 5 条实证）。
+   *  只认「单 token、无空白、无汉字、2~40 字符」——有空格就可能是句子，交给通用路；
+   *  含汉字说明已经是中文（或中英混排正文），也不碰。 */
+  function looksLikeBareUsername(t) {
+    const s = String(t == null ? '' : t).trim();
+    if (!s || s.length > 40) return false;
+    if (/\s/.test(s)) return false;
+    if (/[\u4e00-\u9fa5]/.test(s)) return false;
+    return /^[A-Za-z0-9_.\-]{2,40}$/.test(s);
+  }
+
   function handleAuthor(node, raw, t, el) {
     const m = t.match(/^(created by|uploaded by|by)\s+([\s\S]+)$/i);
     if (!m) return false;   // 纯作者名不翻
@@ -1528,17 +2020,26 @@ function startDomTranslator(opts) {
     if (!t) return false;
     const el0 = node.parentElement;
     if (!el0) return false;
-    if (SKIP_TAGS.has(el0.tagName)) return false;
+    if (SKIP_TAGS.has(el0.tagName)) { noteSkip('text', 'skiptag', t, el0); return false; }
     // 文本的直爹就是 PRE/CODE（review4-M3）：折叠即丢换行，根本不送翻
-    if (RAW_TAGS.has(el0.tagName)) return false;
-    if (isZhSkip(el0)) return false;
+    if (RAW_TAGS.has(el0.tagName)) { noteSkip('text', 'rawtag', t, el0); return false; }
+    if (isZhSkip(el0)) { noteSkip('text', 'zhskip', t, el0); return false; }
     if (keepSet.has(t)) {
       try { el0.setAttribute('data-zh-key', '1'); } catch (e) { /* ignore */ }
+      noteSkip('text', 'keep', t, el0);
       return false;
     }
 
     // 作者行优先：永远走节点级前缀替换，绝不整块替换（作者名不许翻）
-    if (el0.closest && el0.closest('[class*="author"],[class*="uploader"]')) return handleAuthor(node, raw, t, el0);
+    // F-022-27（0.22）：原来只 `return handleAuthor(...)` —— 它只认 `created by / uploaded by / by`
+    // 三种前缀，**裸用户名直接返回 false**，于是继续走通用文本路径被当正文送翻
+    // （`JohnDoe` → 「约翰·多伊」，点作者主页对不上；本地化过的前缀如「作者：」同样命不中）。
+    // 现在：前缀形态照旧替换；明确处在 author/uploader 容器里但不像句式时，按「裸用户名」处理
+    // —— 不翻、不送模型、不记失败，直接当作已处理。
+    if (el0.closest && el0.closest('[class*="author"],[class*="uploader"]')) {
+      if (handleAuthor(node, raw, t, el0)) return true;
+      if (looksLikeBareUsername(t)) { noteSkip('text', 'username', t, el0); return true; }
+    }
     // 词典前缀句其次（2026-10-26）：健康检查「Missing required mod(s) for: X」整串在
     // 一个文本节点里且整行可点击（祖先 NO_BLOCK_SEL）→ 块级降级、词典全等 MISS，
     // 只有这里能救。放在名字闸门之前：整句不是模组名，零冲突。
@@ -1554,7 +2055,7 @@ function startDomTranslator(opts) {
     // `生化危机4 (2023) Vortex 扩展包913 1.0.1 …`（2026-10-25 用户截图）。
     // 那比保持英文更糟 —— 中文里夹着数字，看着像「翻好了」，实际是垃圾，
     // 而且会被写进 domCache 永久固化（缓存优先于剥尾通道，新算法再没机会跑）。
-    if (fileStemOf(t)) return true;
+    if (fileStemOf(t)) { noteSkip('text', 'filename-nohit', t, el0); return true; }
 
     // 名字闸门优先于块级/节点级：是模组名就走贴名路（只读 cache.json，D1），
     // 既不进模型也不写 domCache；贴不上就保持英文（与 step2 老行为一致）。
@@ -1562,10 +2063,18 @@ function startDomTranslator(opts) {
 
     const blk = leafBlockOf(node);
     if (blk) {
-      if (visited && visited.has(blk)) return false;
-      if (visited) visited.add(blk);
-      const r = processBlock(blk);
-      if (r !== 'nodelevel') return r;
+      // ★ 块级降级（'nodelevel'）时**绝不能**把同块后面的兄弟文本节点一并丢掉。
+      // 以前写的是 `if (visited.has(blk)) return false;`：块降级的典型场景（子元素过多 /
+      // 含外链 / 压缩包整块）恰恰意味着「这块只能靠节点级逐段处理」，可每次扫描里
+      // 只有块内**第一个**文本节点能走到 processNode，其余兄弟在每一轮都被这句丢掉 ——
+      // 于是同一段话里「列表项翻好了、段落一直是英文」（2026-12-08 真机诊断
+      // `degrade:many-children` + 用户截图「半翻」实证）。
+      // 现在 visited 只负责「同一个块别重复序列化」，节点级该走还得走。
+      if (!(visited && visited.has(blk))) {
+        if (visited) visited.add(blk);
+        const r = processBlock(blk);
+        if (r !== 'nodelevel') return r;
+      }
     }
     return processNode(node, raw, t, el0);
   }
@@ -1632,11 +2141,13 @@ function startDomTranslator(opts) {
         const raw = el.getAttribute(attr);
         if (!raw) continue;
         const t = raw.trim();
-        if (!t || t.length > MAX_LEN) continue;
+        if (!t) continue;
+        if (t.length > MAX_LEN) { noteSkip('attr', 'toolong', t, el); continue; }
         // 名字分支：模组名只贴 cache.json 译文（D1），没有就不动、不送模型
         const zn = namePasteOf(t);
         if (zn) {
-          if (zn && coolIfPingPong(el, t, 'attr')) { el.setAttribute(attr, raw.replace(t, () => zn)); count++; }
+          if (coolIfPingPong(el, t, 'attr')) { el.setAttribute(attr, raw.replace(t, () => zn)); count++; }
+          else noteSkip('attr', 'pingpong', t, el);
           continue;
         }
         const hit = lookup(t);
@@ -1644,12 +2155,18 @@ function startDomTranslator(opts) {
           // 词库命中但被熔断：就地停手，绝不掉进下面的入队分支（审计 ④）——
           // 熔断语义是「这块别再动了」，再送模型白烧调用还破坏熔断账。
           if (coolIfPingPong(el, t, 'attr')) { el.setAttribute(attr, raw.replace(t, () => hit)); count++; }
+          else noteSkip('attr', 'pingpong', t, el);
         } else if (isTranslatable(t) && cache[t] === undefined && !queueMeta.has(t) && reviveIfVisible(t, el) && !nameKnown(t)) {
           queue.add(t);
           queueMeta.set(t, { ts: Date.now(), visible: inViewport(el) });
           live.queued = queue.size;
         }
         else if (isTranslatable(t) && cache[t] === undefined && nameKnown(t)) logNameMiss(t, el);
+        // 下面是纯诊断分支（不改任何行为）：把「属性没翻成」的原因也留个痕，
+        // 悬停提示/无障碍标签永远英文时才查得到是被哪道闸门挡的。
+        else if (cache[t] !== undefined) noteSkip('attr', 'cache-same', t, el);
+        else if (!isTranslatable(t, el)) noteSkip('attr', 'trans:' + (transWhy || 'unknown'), t, el);
+        else noteSkip('attr', 'queued-or-cool', t, el);
       }
     }
     return count;
@@ -1739,13 +2256,9 @@ function startDomTranslator(opts) {
     // 一次取多少条：够喂满并发车道就行。之前是 per*lanes*4（20×2×4=160 条），
     // 一页合集 200+ 条文本会整批塞进上下文，直接撞模型窗口
     const cap = Math.max(Math.min(per * lanes * 2, 48), 8);
-    const sorted = Array.from(queue).sort((a, b) => {
-      const ma = queueMeta.get(a) || {};
-      const mb = queueMeta.get(b) || {};
-      if (!!ma.visible !== !!mb.visible) return ma.visible ? -1 : 1;
-      if (a.length !== b.length) return a.length - b.length;
-      return (ma.ts || 0) - (mb.ts || 0);
-    });
+    // 取样顺序 = 页面从上到下（F-022-58）。旧写法按源文长度升序取，
+    // 长简介永远排在每批最后 —— 详见 compareQueueOrder 的注释与真机数据。
+    const sorted = Array.from(queue).sort((a, b) => compareQueueOrder(a, b, queueMeta));
     const items = sorted.slice(0, Math.min(sorted.length, cap));
     items.forEach((t) => { queue.delete(t); queueMeta.delete(t); });
     live.queued = queue.size;

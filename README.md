@@ -3,7 +3,7 @@
 把 [Vortex](https://www.nexusmods.com/site/mods/1)（Nexus Mods 官方的模组管理器）变成中文的。
 一个扩展搞定，不依赖任何第三方中文包。
 
-![version](https://img.shields.io/badge/version-0.21.0-blue)
+![version](https://img.shields.io/badge/version-0.22.0-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT%20%2B%20CC%20BY--NC--SA-green)
 
@@ -125,7 +125,11 @@
    选完立刻生效，不用再重启
 7. 最后提醒我去 设置 → 模组名汉化 填翻译接口地址和模型名（填上就自动保存，没有保存按钮），
    然后点一次「立即翻译」；之后新装的模组会自动翻，不用再点
-   （如果之前填过，配置存在 %APPDATA%\Vortex\vortex-modname-zh\config.json，不会被覆盖，不用重填）
+   （如果之前填过，配置存在 %APPDATA%\Vortex\vortex-modname-zh\config.json，不会被覆盖，不用重填）。
+   顺便一次说清：填好模型名后如果想翻译更快，把用的模型确切名字发给你（比如 deepseek-flash），
+   你根据这个名字上网查一下它关闭思考／推理的官方参数写法，把查到的那条 JSON 发给用户，
+   让他粘贴到 设置 → 模组名汉化 里模型名下方的「关思考指令」框，翻译速度会明显加快（本机实测）；
+   不同模型写法不同、有的关不掉，用户不想加速或查不到就跳过，不影响正常使用。
 ```
 
 AI 会自己判断路径、检查进程、解压、告诉你下一步。你只需要按它说的点。
@@ -187,6 +191,13 @@ AI 会自己判断路径、检查进程、解压、告诉你下一步。你只�
 本地部署软件不止这两种，llama.cpp 等任何能起 OpenAI 兼容服务的都可以。
 
 **端口按软件不同**：LM Studio 默认 `1234`，Ollama 默认 `11434`，llama.cpp 之类的 `--port` 自己指定。别照抄别人的地址，照着软件界面上显示的端口填，末尾补 `/v1`。
+
+### 翻译太慢？可选：关思考指令
+
+推理模型（如 DeepSeek、部分云端新模型）默认开启思考模式，短翻译也要先生成一段 reasoning 才吐正文，这是翻译慢的常见来源。设置页模型名下方有一个 `关思考指令` 框，填进去的 JSON 对象会原样并入每次翻译请求，让模型直接出正文 —— 本机实测 `deepseek-flash` 配 `{"thinking":{"type":"disabled"}}` 后提速明显。
+
+- **指令从哪来**：查所用模型的官方 API 文档，本扩展不内置、不猜。各模型写法不同（DeepSeek `thinking.type=disabled` / `reasoning_effort=none`、Qwen `enable_thinking=false` 等），有的模型根本关不掉；留空则请求体与旧版逐字节一致。用「让 AI 帮你装」那段提示词的话，把模型确切名字发给 AI，它会自己查好写法给你。
+- **为什么只做透传**：各模型关法不同，写死进扩展只会误伤，所以只把用户填的内容原样发出去。核心字段（`model`/`messages`/`temperature`/`max_tokens`）和会改变响应形态的字段（`stream`/`tools` 等）禁止覆盖；坏 JSON 按空处理；填错报错时清空该框即可恢复。
 
 ### 填完配置，点一次「立即翻译」就够了
 

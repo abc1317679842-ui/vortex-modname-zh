@@ -278,6 +278,62 @@ if (nk !== t) { ...查 lexNorm... }
 - `readJson` 的兜底参数用 `null` 或深拷贝的默认值，绝不传正在被修改的那个对象。
 - 运行时派生出来的数据（游戏名合并、词表展开）放在独立变量里（`runtimeTerms`），每次配置重载/保存后重新合并；`config.json` 只存用户自己写的那部分。
 
+### 4.7 语种判据不许把「实现假设」当「事实」（F-022-53）
+
+**症状**：韩文、日文、俄文、泰文、阿拉伯文、希伯来文、印地文、乌克兰文的 Mod 简介**永久显示英文**，日志上一条都不报。希腊文/越南文更怪：块级翻、节点级不翻（同一种文字两套结论）。
+
+**根因（三条，都是判据写死了「世界只有中文和英文」）**
+
+| # | 旧判据 | 它隐含的假设 | 后果 |
+|---|---|---|---|
+| R1 | `CJK.test(s)` ⇒ 已是中文 | 「有汉字就是中文」 | 日文夹汉字（`神経` `接続`）→ 整段判「已是中文」永不翻，还被归进 `unit:has-cjk` 这种「看起来无害」的原因，被降噪折进 `q` |
+| R2 | `/[A-Za-z]{2,}/` ⇒ 可译 | 「只有拉丁字母是文字」 | 韩文（`스텔라 블레이드`）、纯假名、俄文、泰文、阿拉伯文全部判「没有可译文字」→ `trans:no-letters` |
+| R3 | 占比白名单 `[A-Za-z0-9]` | 「字母=ASCII」 | 非拉丁字母全算符号，0.85 永远过不了。泰文/印地文的元音符号还是 `\p{M}`（组合附标），只写 `\p{L}\p{N}` 也不够 |
+
+**纪律**
+
+- **「已经是中文」的正确判据是「含汉字且不含任何非拉丁文字」**，不是「含汉字」：
+  ```js
+  function looksChinese(s) { return CJK.test(s) && !NONLATIN_SCRIPT.test(s); }
+  ```
+  `NONLATIN_SCRIPT` 一份定义覆盖 13+ 种文字系统（希腊/西里尔/亚美尼亚/希伯来/阿拉伯/天城文/孟加拉/泰米尔/泰/老挝/缅甸/格鲁吉亚/谚文 jamo+音节+兼容/平假名/片假名含半角）。**拉丁字母不在里面**——否则英文会被判成「非中文」。
+- **「有可译文字」的正确判据是「有拉丁字母或任意非拉丁文字」**：
+  ```js
+  function hasLetters(s) { return /[A-Za-z]{2,}/.test(s) || NONLATIN_SCRIPT.test(s); }
+  ```
+- **字符占比白名单用 Unicode 属性，不要手列区间**：`/[\p{L}\p{N}\p{M}]/u`。`\p{M}` 不能省——泰文/印地文的元音是组合附标，漏了这两种语言永远过不了线（实测 `✅/—` → 加 `\p{M}` 后 `✅/✅`）。
+- **判据改在最底层，两层闸门必须同时改**：块级 `okUnit` 与节点级 `isTranslatable` 各有一份，只改一处会出现「块级翻、节点级不翻」——希腊文/越南文就是这样被发现的（同一种文字两套结论＝一定有一处漏改）。
+- **放宽「要不要翻」时，绝不能连带放宽「翻完算不算数」**：`cleanStaleCache` 仍按「译文不含中文就删」清缓存，判据是传入的 `cjkRe`，调用点仍传 `CJK`。输出侧一旦放宽，模型返回原文也会被当成有效译文写进缓存，比不翻更糟。
+- **判据放开后提示词必须同步放开**：旧提示词写「原文一定是英文」，模型遇到韩文会当「用户贴错了」原样返回——判据放开了，输出还是英文。三处（UI / 段落 / 名称）都要改成「原文可能是英文、韩文、日文、俄文等，一律译成中文，禁止因为『不是英文』而原样返回」。
+
+**刻意保留的不翻**：**中英混排**（`安装到 Stellar Blade 目录`）。它含汉字且不含非拉丁文字 ⇒ `looksChinese` 为真 ⇒ 不翻。这是对的：这类文本已经是中文，中间夹的产品名再翻一次只会变成 `安装到 星刃 目录`，反而更差。
+
+**验证方式**：`D:\测试临时文件夹\lang-gate-table.cjs`，17 语种 × 两层闸门的表；判据改动必跑，看的是「该翻的翻没翻、该跳的跳没跳」，不是「有没有报错」。
+
+### 4.8 品牌表：多词短语、弱专名、标点（F-022-56）
+
+**症状**：`Mod Organizer 2` 被判漏翻出 `Organizer`；`Steam Deck` 判出 `Steam` `Deck`；`Epic Games Launcher` 三个词全是残留；`Steam` `Linux` `GitHub` `GameBanana` 在中文译文里"看起来像没翻"。
+
+**根因（三条，都不分游戏、不分用户）**
+
+| # | 根因 | 后果 |
+|---|---|---|
+| 1 | `residueWords` 按**单词**查 `keepNameSet`，而表里存的是**完整短语** | 品牌名大量是多词 → 短语永远匹配不到单词 → 系统性失效 |
+| 2 | 品牌表只收 MOD 生态（193 条），缺通用软件/系统/硬件名 | 任何用户在任何游戏页面都会撞到 `Steam Deck` / `Linux` / `GitHub` |
+| 3 | 表里混着 `Edge` / `Source` / `Metal` / `Games` 这类弱义词 | 无条件豁免 → 「cutting edge」里的 edge 永远不翻 |
+
+**纪律**
+
+- **多词短语必须整体匹配**：分词后按「最长优先」拼 2~4 词回查集合，被覆盖的词不再参与残留判定。不预建短语集合——直接拼回去查主集合，省一份要同步的派生数据。
+- **弱专名只在大写时豁免**（`KEEP_UPPER_WORDS`）：`Steam` 保留 / `steam`（蒸汽）该翻；`Windows` / `windows`；`Unity` / `unity` 同理。更弱的（`Edge` `Source` `Metal` `Opera` `Safari` `Brave` `Rockstar` `Origin` `Rufus` `Harmony` `Games` `Material` `Kit` `Core`）**连大写也不单收**，只能整短语收（`Microsoft Edge` / `Source Engine` / `Material Symbols` / `Steam Deck`）。
+- **标点条目要补变体**：`.NET Framework` / `Paint.NET` / `Easy Anti-Cheat` / `7-Zip` 的标点是分词分隔符，n-gram 拼回来是 `net framework`，表里存的是带点写法 → 永远匹配不到。`expandKeepPunct()` 补一份「标点压空格」写法，幂等。
+- **游戏名绝不进保留表**：本扩展的核心就是把游戏名翻成中文（`gamenames.json`）。品牌表只收平台/工具/引擎/硬件/格式/文件名。数据文件里要有硬校验 + 测试断言，因为「Skyrim 不可译」这种建议看起来非常合理，实际是把这个扩展的主要功能关掉。
+- **判「漏翻」要用两张表**：`residueWords` 回答「哪些英文没被豁免」，`commonEnWords` 回答「其中哪些是普通英文词」。顺序不能反——品牌表先挡，否则 `steam` 会被判漏翻。
+- **「该翻」词表不能只用网页词频**：`chunk` / `outfit` / `replacer` / `installer` / `loader` / `nude` / `launcher` / `rework` 在 Google 10k 里一个都没有。必须补一张模组领域必翻词（`en-freq.json` 的 `domain`）。
+- **判据之前先剥掉非文案**：`<img width="1362" height="596" …>` 的属性名会被当成漏翻词。伪标签 `<i1>`、占位符 `{{1}}`、真 HTML 标签、实体都要先剥。
+
+**为什么加规模不盲目**：`residueWords` 的调用点有 20 多处（`modNameOk` / `healStaleCacheEntries` / `refineByWords` 全在用）。改它等于全局改判据 → 必须跑全量测试，且沙箱测试要同步补注入 `keepUpperSet`（传空 Set = 与旧行为等价）。
+
 ---
 
 ## 5. 定时器纪律
@@ -294,6 +350,36 @@ if (nk !== t) { ...查 lexNorm... }
 - 一个职责一个定时器。
 - 所有定时器都要 `.unref()`（不阻塞进程退出）。
 - 定时器里做重活前先判 `flushing` / `writing` / `queue.size`，避免和主流程打架。
+
+### 5.2 「为什么跳过」常驻诊断（`dom skip reasons`）
+
+**症状**：界面上某段还是英文，`translator.log` 里**什么都没有**。这不是漏翻，而是那段
+根本没送翻 —— 它在某道闸门静默 `return` 了。没有这条日志就只能靠猜，猜错的代价是改错地方。
+
+**形态**（每 8 秒汇总一条，`cfg.skipDiag === false` 可关）：
+
+```text
+[info] dom skip reasons {"sec":8,"n":7,"by":{
+  "block":{"unit:noise:camel":{"n":5,"samples":["…40 chars…"],"where":["div.nxm-prose.nxm-prose-bbcode"]}},
+  "node":{"trans:size":{"n":2,"samples":["…"],"where":["span.truncate"]}}}}
+```
+
+怎么读：
+- `kind` = 走到哪一层（`text` 文本节点前置闸门 / `block` 段落单元 / `node` 节点级 / `attr` 属性）；
+- `reason` = 被哪道闸门判死（`unit:` 与 `trans:` 后面跟的是 `okUnit`/`isTranslatable` 的子原因）；
+- `n` 是这个窗口的次数（**不是累计**），`samples` 最多 3 条（每条截 90 字），`where` 最多 2 个元素形态。
+
+**纪律**
+- 诊断**只许观测**：不许入队、不许送模型、不许写缓存、不许改判定结果（`tests/skip-diag-test.js` 组 B 钉死）。
+- 新增任何「静默 return」出口都必须补一条 `noteSkip`，否则测试组 C 会红。
+- 判据要报原因时用「返回标签 + 薄包装」：`isNoise(s)` 就是 `noiseWhy(s) !== ''`。
+  **绝不允许把判据复制成两份**（一份判定、一份解释），那必然漂移。
+- 定时器 `unref()`；`noteSkip` 全程 `try/catch`，诊断自己不能把翻译搞挂。
+
+### 5.3 元素形态（`descOf`）
+
+只取 `tagName` + 前两个 class（如 `div.nxm-prose.nxm-prose-bbcode`）。定位「是哪个容器」
+比文字更有用：同一个 reason 集中在同一个 class 上，问题就在那个容器上。
 
 ### 5.1 init 阶段禁止调用 `context.api`
 

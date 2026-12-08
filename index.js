@@ -30,6 +30,9 @@ const GAME_NAMES_PATH = path.join(EXT_DIR, 'gamenames.json');
 // 明确「保持英文、不要译」的名字（官方就叫英文 / 中文圈没有通用译名）。
 // 命中就写进缓存并标记已处理：0 次模型调用，也不会被当成「失败」反复重试。
 const GAME_KEEP_PATH = path.join(EXT_DIR, 'gamenames-keep.json');
+/** 「该翻」英文词表（F-022-57）：common=Google 10k 网页词频，domain=模组语境必翻词。
+ *  用途：判断译文里残留的英文是「正确保留的专名」还是「漏翻的普通词」。 */
+const EN_FREQ_PATH = path.join(EXT_DIR, 'en-freq.json');
 const PACK_PATH = path.join(EXT_DIR, 'pack.json');
 
 /** 出厂固定词/短语的长度上限（字符）。超过这个长度的一律视为「整段译文」（模组描述 /
@@ -79,12 +82,9 @@ const NAME_FAIL_TTL = 7 * 24 * 3600 * 1000;
 // 版别标记短语表（用户 2026-10-24 拍板：ULTRA Plus → 超强版）：整词短语替换，零模型调用。
 // 模型对「大写 + 空格」的版别标记经常照抄，而 residueWords 把全大写的 ULTRA 当专名放行、
 // 只留 Plus 当残留 → 词级补翻只能补出半个。边界用「非字母数字」：连写（ULTRAPLUS）不换。
-// 词级补翻提示词：一次送一批残留英文词，按行对应返回。
-const WORD_PROMPT = [
-  '你是游戏模组名翻译助手。下面每行是一个需要翻译的英文单词或短语，出自游戏模组名。',
-  '请逐行给出对应简体中文，行数与顺序一一对应，不要输出解释、编号或引号。',
-  '专有名词（模组名、工具名、作者名）没有通用译法时可保留英文原文。',
-].join('\n');
+// F-022-91（2026-12-08）：这里原本还有一段 WORD_PROMPT（词级补翻的提示词），唯一下游是
+// translateWords；translateWords 自 F-019-37 起零调用点，2026-12-08 按审计结论整段删除，
+// 提示词一并移除，不留「只有注释说它有用」的死配置。
 
 // seed 质检（P3-1）：整值被引号壳包裹的译文是坏的（模型把输出又包了一层引号），
 // 灌进 domCache 会让界面显示 “下载” 这种带壳文本。原文自己以引号开头时放行
@@ -178,7 +178,9 @@ const DEFAULT_CFG = {
   enabled: true,
   autoTranslateOnInstall: true,
   requestDelayMs: 300,
-  provider: { type: 'openai', baseUrl: '', apiKey: '', model: '' },
+  // F-023-01：用户自填的额外请求体字段（JSON 对象字符串，如关思考指令）。
+  // 缺省即空、出厂 config.json 不写这个键；扩展不内置任何厂商指令。
+  provider: { type: 'openai', baseUrl: '', apiKey: '', model: '', extraBody: '' },
   fallbackLibre: false,
   includeCollections: true,
   writeToNameField: false,
@@ -256,6 +258,48 @@ const WORD_FIXES = {
 let termExact = null;
 let gameKeep = [];      // 明确保持英文的名字（gamenames-keep.json）
 let keepNameSet = new Set();  // 同上，小写集合（residueWords 判「品牌词不算残留」用）
+
+/** 弱专名词（F-022-56）：本身也是普通英文词，**只有首字母大写时**才当专名豁免。
+ *
+ *  为什么不进 gamenames-keep.json：那张表是「无条件保留」，而这些词小写时该翻。
+ *  实测代价对照：`Steam` 是无条件保留没错，但 `steam`（蒸汽）、`windows`（窗口）、
+ *  `unity`（统一）在普通英文里是常用词，无条件豁免会把这些**该翻**的也放过去。
+ *
+ *  更弱的词（Edge / Source / Metal / Opera / Safari / Brave / Rockstar / Origin /
+ *  Rufus / Harmony / Games / Material / Deck）**连大写也不单独收** ——
+ *  句首大写会让它们蒙混过关，只能整短语收（`Microsoft Edge` / `Source Engine` /
+ *  `Material Symbols` / `Steam Deck`）。
+ */
+const KEEP_UPPER_WORDS = ['steam', 'windows', 'unity', 'proton', 'frostbite',
+  // 键盘键名：界面上就是这几个字母，翻成「控制键」反而看不懂。
+  // 只列 4 字母以上的 —— Alt / Tab / Esc / Del / Ins 会被 `w.length < 4` 先跳过，
+  // Home / End / Page 不收（`Home page` 这种里 Home 该翻，收了会放大漏翻）。
+  'ctrl', 'shift'];
+const keepUpperSet = new Set(KEEP_UPPER_WORDS);
+
+/** 「该翻」英文词集合（F-022-57，en-freq.json 载入）：通用高频词 ∪ 模组领域必翻词。 */
+let enFreqSet = new Set();
+/** 模组领域必翻词（Google 网页词频表缺的那批：outfit / replacer / loader / nude …），
+ *  单独留一份只为日志说清楚「为什么判它该翻」。 */
+let enDomainSet = new Set();
+
+/** 给 keepNameSet 补「标点压平」变体（F-022-56）。
+ *
+ *  背景：residueWords 用 `[^A-Za-z0-9]+` 拆词，`.NET Framework` 会被拆成
+ *  `NET` / `Framework`，n-gram 拼回来是 `net framework` —— 而表里存的是
+ *  `.net framework`（带点），**永远匹配不到**。`Paint.NET` / `Easy Anti-Cheat`
+ *  / `7-Zip` / `powerofthree's Tweaks` 全中同一坑。
+ *  这里对含标点的条目额外加一份「标点→空格」的写法，让 n-gram 能命中。
+ *  幂等：展开后的形式不含标点，再来一次 flat === 自身，不会重复追加。
+ */
+function expandKeepPunct() {
+  if (!keepNameSet || !keepNameSet.size) return;
+  for (const n of Array.from(keepNameSet)) {
+    if (typeof n !== 'string' || !/[.\-/+_()\[\]{}&,:'"]/.test(n)) continue;
+    const flat = n.replace(/[.\-/+_()\[\]{}&,:'"]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (flat && flat !== n && !keepNameSet.has(flat)) keepNameSet.add(flat);
+  }
+}
 let runtimeTerms = null; // 游戏名对照表（运行时，绝不写回 config.json）
 let domStarted = false;  // DOM 层是否已启动（它是一次性注入的，启停不对称）
 let startDomRef = null;  // 由 main() 赋值的启动函数，供设置页「打开实时翻译」时补启
@@ -402,7 +446,13 @@ function normKey(s) {
   // 而 \s 不认零宽字符，顺序反了会留下粘住的词。
   // 零宽字面量与 dom-translator.js 的 ZW_RE 必须逐字符一致（namepaste 组 9 对拍）；
   // 这里刻意内联而不引用模块级常量 —— 测试沙箱只抽函数，引用外部变量会 ReferenceError。
-  return String(s == null ? '' : s).replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+  // F-022-20（0.22）：剥离集原来只有 U+200B-200D/2060/FEFF，漏了四类会让键分裂的字符：
+  //   · U+2061-2064 不可见运算符（Function Application / Invisible Times / Separator / Plus）
+  //   · U+00AD 软连字符（从网页复制名字时常见）
+  //   · U+202A-202E bidi 嵌入/覆写（U+202E 放进去会让屏幕倒序，且键永远对不上）
+  //   · C0 控制符与 DEL（含 NUL）—— 留 \t\n\r 不动，它们由下面的 \s+ 折叠处理
+  // 同时补 U+200E/200F（LRM/RLM，与 200B-200D 同族）。
+  return String(s == null ? '' : s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /** 扩展版本号。**缓存挂在函数对象上，不引模块级变量** —— 测试沙箱按函数名抽源码
@@ -465,10 +515,50 @@ function residueWords(name) {
   const s = String(name == null ? '' : name).replace(/_+/g, ' ');
   const out = [];
   const seen = new Set();
-  for (const w of s.split(/[^A-Za-z0-9]+/)) {
+  const words = s.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  // F-022-56（0.22）：多词品牌短语必须先整体匹配。
+  //   `keepNameSet` 存的是**完整短语**（`mod organizer 2` / `nexus mods` / `next gen`），
+  //   而旧实现 `for (const w of s.split(...))` 只查**单词** → 完整短语永远匹配不到
+  //   单个词，多词品牌在残留判定里系统性失效（实测 `Mod Organizer 2` 判出残留
+  //   `Organizer`、`Epic Games Launcher` 判出三个词全是残留）。
+  //   修法：按「最长优先」做 n-gram 覆盖（最多 4 词），被短语覆盖的词不再参与残留判定。
+  //   不预建短语集合 —— 直接拿 n-gram 拼回去查 keepNameSet，省一份需要同步的派生数据。
+  const covered = new Array(words.length).fill(false);
+  if (keepNameSet && keepNameSet.size) {
+    for (let i = 0; i < words.length; i++) {
+      if (covered[i]) continue;
+      for (let n = 4; n >= 2; n--) {
+        if (i + n > words.length) continue;
+        let key = words[i].toLowerCase();
+        for (let j = 1; j < n; j++) key += ' ' + words[i + j].toLowerCase();
+        if (keepNameSet.has(key)) {
+          for (let j = 0; j < n; j++) covered[i + j] = true;
+          i += n - 1;
+          break;
+        }
+      }
+    }
+  }
+  for (let idx = 0; idx < words.length; idx++) {
+    if (covered[idx]) continue;
+    const w = words[idx];
     if (!w || w.length < 2) continue;
     if (/^v?\d/i.test(w)) continue;                      // 版本号（v1.5 / 1.5 / 5.01）、fileId（913）
-    if (/[A-Z]{2,}/.test(w)) continue;                   // 连续大写＝专名（VAXIS / UE4SS / ULTRA）
+    // F-022-77b（2026-12-08 按实测修）：原来「词里含连续大写」就整词丢弃 —— 缩写前缀的复合词
+    //   `HUDFramework` / `HD2ModManager` / `ScriptHookRDR2` / `CSharpLoader` 被当成纯专名，
+    //   nothingToTranslate 判「无可翻」直接跳过，界面永远英文（语料实测 246 条）。
+    //   改法：先按 camel 边界拆段，段里有 ≥4 字符且含小写字母的，说明这词里裹着真词，照常判残留；
+    //   整词就是缩写/代号（`UE4SS` / `VAXIS` / `CBBE`）才继续丢。不引入任何词表，也不再拿
+    //   「不在词库」当专名判据（那条 2026-11-06 撤销过，107 条误跳）。
+    //   实测：语料 9143 条跳过 620 → 374（修 246 条误跳，新增误跳 0）。
+    if (/[A-Z]{2,}/.test(w)) {
+      const segs = w.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(' ');
+      let real = false;
+      for (const sg of segs) {
+        if (sg !== w && sg.length >= 4 && /[a-z]/.test(sg)) { real = true; break; }
+      }
+      if (!real) continue;                               // 连续大写＝专名（VAXIS / UE4SS / ULTRA）
+    }
     if (w.length < 4) continue;                          // 最短 4：Oils / Quen / Igni / Aard / Axii 全在这一档
     // 0.16.3 续 18：小写普通词不再是免检牌。`召唤并骑乘roach功能` 里的 roach 是模型
     // 自己写成小写的（原文 Roach），旧规则 `!/^[A-Z]/ → continue` 让它彻底隐身 ——
@@ -476,10 +566,45 @@ function residueWords(name) {
     // 代价是英文虚词可能被当残留，用一张短词黑名单挡掉（约定俗成不翻的那批）。
     if (/^(?:with|from|into|mod|mods|pack|plus|also|only|full|more|next|best|this|that|your|when|then|than|over|under)$/i.test(w)) continue;
     const lw = w.toLowerCase();
-    if (keepNameSet && keepNameSet.has(lw)) continue;    // 品牌词保留英文
+    // F-022-56：弱专名先按「大写限定」判，别落进无条件的分支。
+    // F-022-77b 配套：本函数会被测试按花括号抽出来单跑，沙箱只注 keepNameSet 是历史约定，
+    //   keepUpperSet 可能不在作用域 —— 加 typeof 守卫（这个坑是 021 套当场 ReferenceError 暴露的）。
+    const upper = (typeof keepUpperSet !== 'undefined' && keepUpperSet) ? keepUpperSet : null;
+    if (upper && upper.has(lw)) {
+      if (/^[A-Z]/.test(w)) continue;
+    } else if (keepNameSet && keepNameSet.has(lw)) continue;    // 品牌词保留英文
     if (seen.has(lw)) continue;
     seen.add(lw);
     out.push(w);
+  }
+  return out;
+}
+
+/** 译文里「该翻却原样残留」的英文词 —— 疑似漏翻（F-022-57）。
+ *
+ *  与 `residueWords` 的分工必须分清，否则会变成两套判据打架：
+ *    · `residueWords` 回答「哪些英文**没被豁免**」——它只看形态与品牌表；
+ *    · `commonEnWords` 回答「其中哪些是**普通英文词**」——它再加一层「该翻」词表。
+ *  顺序不能反：品牌表（含 `Steam` 大写限定）先挡掉，剩下的才可能是漏翻。
+ *  实测反例：`Steam Deck 兼容` 必须先被短语豁免，否则 `Steam` 会被判漏翻（误伤）。
+ *
+ *  只做**判定**，不做修改 —— 是否补翻由调用方决定（当前口径：只记日志，不动译文）。
+ */
+function commonEnWords(text) {
+  const out = [];
+  if (!enFreqSet || !enFreqSet.size) return out;
+  // ⚠ 先剥掉「不是文案」的部分，否则标签属性会被当成漏翻（实测踩到）：
+  //   `<img width="1362" height="596" alt="图片" src="https://github.com/user-attachments/assets/...">`
+  //   → width / height / user / attachments / assets 五个词全被判「该翻却残留」，
+  //   而它们只是 HTML 属性名，界面上一个字都不会显示。
+  const clean = String(text == null ? '' : text)
+    .replace(/<\/?i\d+>/g, ' ')          // 伪标签（回填用的 <i1>…</i1>）
+    .replace(/\{\{\s*\d+\s*\}\}/g, ' ')   // 占位符 {{1}}
+    .replace(/<[^>]*>/g, ' ')             // 真 HTML 标签（属性全在里面）
+    .replace(/&[a-z]+;/gi, ' ');          // 实体 &amp; &lt;
+  for (const w of residueWords(clean)) {
+    const lw = String(w).toLowerCase();
+    if (enFreqSet.has(lw)) out.push(w);
   }
   return out;
 }
@@ -543,7 +668,12 @@ function brandTokenOf(name) {
 
 /** 精确匹配：整个名字就在保英文词库里（大小写不敏感） */
 function isKnownBrand(s) {
-  const t = String(s == null ? '' : s).trim().toLowerCase();
+  let t = String(s == null ? '' : s).trim().toLowerCase();
+  // F-022-41（0.22）：下载链的缓存键/显示串带 `dlname:` 前缀时必须先剥掉再判 ——
+  // 否则 `dlname:Fluffy Mod Manager` 明明在 keep 名单里也判不中，
+  // 缓存里那条旧中文（`Fluffy模组管理器`）永远不会被「应保原文」纠回来。
+  // 前缀名只此一处定义（其它地方都是拼 `'dlname:' + k`），剥也只在判定入口剥。
+  if (t.indexOf('dlname:') === 0) t = t.slice(7).trim();
   if (!t || !keepNameSet) return false;
   return keepNameSet.has(t);
 }
@@ -768,6 +898,7 @@ function rebuildKeepNames() {
     const zh = String(t.zh || '').trim().toLowerCase();
     if (zh === en) keepNameSet.add(en);
   }
+  expandKeepPunct();   // F-022-56：标点条目补一份「空格写法」，让 n-gram 短语匹配能命中
   cfg.gameTerms = (runtimeTerms || []).concat(brandMaskTerms(), wordFixTerms());
 }
 
@@ -1002,6 +1133,90 @@ function modNameOk(raw, out) {
   // 注意：两个正则都要以 `(` 开头 —— 测试沙箱的源码抽取器不认「空格后接正则」，
   // 会把字符类里的引号当成字符串起点，切片直接越界（实测 modNameOk 被抽成 522 行）。
   if ((/^[“”"'‘'「『《]/.test(zh)) && (/[””"'’'」』》]$/.test(zh)) && zh.length <= src.length + 6) return false; // R2
+  // S3（0.22 审计，2026-12-08）：R2 要求**首尾都是引号**，而模型最常见的糊弄形态是
+  //   「引号包住英文原名 + 引号后面还挂中文尾巴」：Super Mod → “Super Mod”版本、
+  //   Sword FX → “Sword FX”版本。尾巴一挂，R2 的收尾判据就不成立。
+  // ⚠ 第一版 R2b 判据写成「引号内含拉丁 + 引号后有中文 → 拒」，**误杀严重**
+  //   （反向审计实测 5/5）：中文里「书名号/引号包住游戏名或品牌，后面接真翻译」
+  //   是**标准写法**，不是凑数：
+  //     《GTA5》优化补丁、「BepInEx」插件、《Skyrim》汉化补丁、「SKSE」插件、「Vortex」扩展
+  //   这些全是合法译名，第一版把它们的整条拒收 → 记 3 次 → 封 7 天，正好是 S3 要修的那条链。
+  // 真判据：区别在**引号外那截中文是「泛称凑数」还是「承载语义的真词」**。
+  //   凑数：版本 / 模组 / 插件 / 补丁 / 扩展 / 工具 / 汉化 / 管理器 / 加载器 …（纯类别词，无信息量）
+  //   真翻：优化补丁 / 汉化补丁 / 全局聊天 / 插件管理器 …（≥3 个字且不是纯泛称，或泛称但原文有对应词）
+  //   → 引号外去掉标点空白后，**汉字 ≤3 且落在泛称/角色表里、且原文查不到对应源词**才拒。
+  //   这样 Super Mod→“Super Mod”版本 拒（「版本」在表里、原文无 version），
+  //   而 《GTA5》优化补丁 放行（「优化补丁」4 字，超长度上限）。
+  // ⚠ 引号一律写 \u 转义、注释里不许出现反引号：沙箱按花括号配平抽函数，见了会错位。
+  if ((/^[\u201c\u201d\u0022\u0027\u2018\u0027\u300c\u300e\u300a]/.test(zh))) {
+    const qm = zh.match(/^[\u201c\u0022\u300c\u300e\u300a][^\u201d\u0022\u300d\u300f\u300b]*[A-Za-z][^\u201d\u0022\u300d\u300f\u300b]*[\u201d\u0022\u300d\u300f\u300b]([\s\S]*)$/);
+    if (qm) {
+      // F-022-79（2026-12-08 反向审计修）：原来 tail 只剥空白，随后拿 ^…$ 精确锚定的 filler 去比 ——
+      //   尾巴一带标点（右引号后接（版本）/·版本/版本。/【版本】）就必然失配，
+      //   实测 18 种变体两参全部放行，与本段注释自述的「去掉标点空白后再判」相互矛盾。
+      //   改为只留汉字再比：标点、括号、全角空格都不算汉字，不参与锚定。
+      //   F-022-79b（2026-12-08 二轮反向审计修）：只留汉字会把尾巴里的 HD / 2K / v2 / 1.0
+      //   一起切掉，残余单字「版」正好撞 filler —— `《Skyrim》HD版`、`「SKSE」v2版` 被误杀；
+      //   裸数字版本号（`“SKSE”版本2.0`）也因 tail 只剩「版本」而被当成凭空加词。
+      //   F-022-79c（自审一轮后收口）：不能简单「把字母数字留着就行」——那样
+      //   `“Super Mod”版本2.0` 会整段不命中 filler 而漏判（原文压根没有 2.0）。
+      //   定稿：汉字与字母数字分开算 ——
+      //     · cjkTail 只留汉字，filler 锚定只对 cjkTail（`HD版` → 「版」、`版本2.0` → 「版本」）；
+      //     · latinTail 里的字母数字，只要在原文里出现过，就算「原文自带的版本号/代号」，sourced。
+      //   于是：`Skyrim HD → 《Skyrim》HD版`（HD 在原文）放；`Super Mod → “Super Mod”版本2.0`（2.0 不在原文）拒。
+      //   ⚠ 自审实录：第一版剥标点时把 `.` 也剥了 → `版本2.0` 的 latinTail 变成 `20`，
+      //   在原文 `SKSE 2.0` 里当然找不到，三族误杀依旧（专项当场 3 红）。号点必须留着。
+      const tail = String(qm[1] || '').replace(/[^0-9A-Za-z._\-\u4e00-\u9fa5]/g, '');
+      const cjkTail = (tail.match(/[\u4e00-\u9fa5]/g) || []).join('');
+      const latinTail = tail.replace(/[\u4e00-\u9fa5]/g, '');
+      const tailCjk = cjkTail.length;
+      //   F-022-88（全量审计第二轮）：泛称表只到 2 字，角色词（管理器/加载器/编译器/编辑器 = 3 字，
+      //   框架/助手 = 2 字但不在表里）整族从 R2b 漏过去 —— 「Super Mod」管理器、
+      //   「BepInEx」加载器 实测 42/42 全放，属「引号包原名 + 凭空功能宣称」的凑数形态。
+      //   把角色词并入同一张表（源词判据与 S1b 的 roleMap 对齐），长度上限抬到 3。
+      const filler = /^(?:版本|模组|插件|补丁|扩展|工具|汉化|翻译|合集|包|版|系列|相关|资源|管理器|加载器|编译器|编辑器|框架|助手)$/;
+      const tailMaxCjk = 3;
+      // 尾巴是泛称还不够 —— 得看**原文里有没有对应的词**。
+      //   `BepInEx Plugin → 「BepInEx」插件`：原文有 Plugin，译成「插件」是真的翻了，放行。
+      //   `Super Mod → “Super Mod”版本`：原文没有 version 字样，「版本」是凭空加的，拒。
+      //   这条对称判据与 R6 元话术判据同一思路（原文有同义字样时放行）。
+      // F-022-82：`系列/版/包/相关/资源` 五个词在 filler 表里，却没有 fillerSrc 映射 ——
+      //   `ENB Series → 「ENB」系列` 明明是真翻译，却因「查不到源词」被判凭空加词。
+      const fillerSrc = {
+        '版本': /version|ver\b|v\d/i, '模组': /\bmods?\b/i, '插件': /plug\s*in/i,
+        '补丁': /patch|fix/i, '扩展': /extension|extension|expand/i, '工具': /tool|util/i,
+        '汉化': /chinese|chn|cn\b|translat/i, '翻译': /translat/i, '合集': /collection|pack/i,
+        '系列': /series/i, '版': /version|edition|\bv\d/i, '包': /\bpack\b/i,
+        '相关': /related/i, '资源': /resource/i,
+        '管理器': /manager|organizer/i, '加载器': /loader|launcher/i, '编译器': /compiler/i,
+        '编辑器': /editor/i, '框架': /framework/i, '助手': /assistant|helper/i,
+      };
+      let sourced = false;
+      if (tailCjk > 0 && tailCjk <= tailMaxCjk && filler.test(cjkTail)) {
+        for (const k of Object.keys(fillerSrc)) {
+          if (cjkTail.indexOf(k) >= 0 && fillerSrc[k].test(src)) { sourced = true; break; }
+        }
+        // 尾巴里的字母数字必须**带 token 边界**命中原文（F-022-81）：
+        //   `2` 靠 `2023` 里的 2 混过去，就是把原文没有的版本号写进显示名 ——
+        //   实测 `Super Mod 2023 → “Super Mod”版本2`、`Super Mod 12 → 版1`、
+        //   `Super Mod → 版本m`（m 是 mod 的字母）原本全放。数字尾巴按「紧邻不得是数字」，
+        //   纯字母尾巴按「紧邻不得是字母数字」；`SKSE v2.0` 里的 `2.0`（前是 v）仍算命中。
+        // F-022-81b（自审一轮）：只写字尾还不够 —— `Super Mod v1.2 → “Super Mod”版本2.0`
+        //   靠 fillerSrc 的 `v\d` 认了「原文有版本」，却把版本号写成 2.0（原文是 1.2）。
+        //   尾巴里**凡带字母数字**，必须逐个 token 都在原文里出现，不能拿别的数字顶替。
+        const runsTail = latinTail.match(/[A-Za-z0-9][A-Za-z0-9._]*/g) || [];
+        const tokOk = (r) => {
+          const esc = r.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = /[0-9]/.test(r)
+            ? new RegExp('(?<![0-9])' + esc + '(?![0-9])', 'i')
+            : new RegExp('(?<![A-Za-z0-9])' + esc + '(?![A-Za-z0-9])', 'i');
+          return re.test(src);
+        };
+        const latinSourced = runsTail.length > 0 && runsTail.every(tokOk);
+        if (!(latinSourced || (sourced && !runsTail.length))) return false; // R2b
+      }
+    }
+  }
   const asciiOf = (s) => (String(s).match(/[A-Za-z0-9._]+/g) || []).join('');
   const aSrc = asciiOf(src);
   const aZh = asciiOf(zh);
@@ -1026,7 +1241,104 @@ function modNameOk(raw, out) {
   // 0.18：字符类补 `-`。以前 `SB-UE4SS-3.1.0-20250927` 被连字符切成 ≤5 字符碎片，
   // 一条长英文残留都抓不到 →「整串原文照抄 + 中文后缀」合法进缓存（真机版本列被汉化）。
   const runs = zh.match(/[A-Za-z][A-Za-z0-9._\-]{11,}/g) || [];
-  if (runs.some((r) => src.indexOf(r) !== -1)) return false; // R4
+  // S1（0.22 审计，2026-12-08）：R4 原判据**不认品牌词**，与 gamenames-keep.json 正面冲突。
+  //   keep 名单 500 条里 30 条含 ≥12 字符 token（Thunderstore / Il2CppInterop / UIExtensions
+  //   / UnityExplorer / MBINCompiler / CommonLibSSE …），它们按设计就是「原样保留英文」，
+  //   模型照抄回来反而被 R4 判「残留英文」→ 整条拒收 → rejectName 记 3 次 → 封 7 天，
+  //   用户症状「这几个工具名怎么点都不翻」。
+  //   BepInEx（7 字符）不受影响，卡点正是 12 字符门槛 —— 这条 bug 只在长品牌名上显形。
+  // 修法：命中的 run 先查 keep 名单（isKnownBrand 完整短语匹配），是登记品牌就不算残留。
+  //   判据优先级不变：非品牌的长残留照旧拒，只是给已登记的品牌开一个精确出口。
+  //   注意：这里只认**整串**命中，不做子串模糊 —— 模糊会让 Il2CppInteropXXXX 这种
+  //   模型自己拼错的名字也蒙混过关（那是真残留，该拒）。
+  // ⚠ 品牌判定**内联**，不调模块级 isKnownBrand：本函数是「唯一一份验收实现」，
+  //   十几个测试沙箱都靠源码抽取单独跑它，引用外部函数 = 那些沙箱集体 ReferenceError
+  //   （本轮实测：写成 isKnownBrand 后 r5-single-tail-test 当场崩）。
+  //   判据与 isKnownBrand 保持一致（去 dlname: 前缀 + 小写 + keep 名单整串命中），
+  //   keepNameSet 用 typeof 守卫，老沙箱没注入时退化为「不豁免」（= 旧行为）。
+  const brandOf = (w) => {
+    let t = String(w == null ? '' : w).trim().toLowerCase();
+    if (t.indexOf('dlname:') === 0) t = t.slice(7).trim();
+    if (!t) return false;
+    if (typeof keepNameSet === 'undefined' || !keepNameSet) return false;
+    return keepNameSet.has(t);
+  };
+  if (runs.some((r) => src.indexOf(r) !== -1 && !brandOf(r))) return false; // R4
+  // S1b（反向审计 2026-12-08）：R4 开了品牌口子后，「整串照抄 + 中文后缀」被一起放行了。
+  //   `Thunderstore Mod Manager → Thunderstore Mod Manager管理器`（Manager 译过又重复）
+  //   `Il2CppInterop → Il2CppInterop 加载器`（原文没有 loader，后缀是凭空加的）
+  //   `UIExtensions → UIExtensions管理器`（同上）
+  //   这三条模型都**没真翻**，只是把原文抄一遍再贴个中文词。
+  // 判据（与 R2b 同一思路）：译文的汉字部分如果**全部**是泛称后缀，且该后缀在原文里
+  //   找不到对应英文词 → 凭空添加，拒。
+  //   放行侧不变：`BepInEx Plugin → BepInEx 插件`（原文有 Plugin）、
+  //   `MBINCompiler → MBINCompiler 编译器`（原文含 Compiler）都还能过。
+  //   注意这里判的是「汉字段全落在泛称表」，真翻译（`Thunderstore 模组管理器`
+  //   里「模组」有 Mod 对应）不会命中。
+  //   F-022-78（2026-12-08 反向审计修）：原来门槛写成 `zhOnly.length <= 3`，4 个字以上
+  //   的「全泛称 + 凭空角色词」整段跳过本段 —— `Il2CppInterop 管理器版本`（5 字）、
+  //   `CommonLibSSE 框架工具`（4 字）实测全部放行，等于门槛写成了漏网口。
+  //   上限去掉：真正的护栏是 `allFiller`（每个汉字都必须被泛称/角色词恰好吃掉），
+  //   长度本身不是判据。副作用面只在「原文含 ≥12 字符登记品牌」这 30 条 keep 上。
+  const zhOnly = String(zh).replace(/[^\u4e00-\u9fa5]+/g, '');
+  if (runs.length && zhOnly.length > 0) {
+    // F-022-72（S1b v2 收敛，2026-12-08）：泛称必须分两类，v1 一刀切误杀了
+    //   UIExtensions → UIExtensions 汉化、UnityExplorer → UnityExplorer 工具（专项测试 2 红实证）。
+    //   类别标签（版本/模组/插件/工具/汉化…）：源是整串登记品牌时 residueWords=0，
+    //     没有可翻的词，「品牌 + 类别标签」是唯一可能的可读输出 —— 与 R3 的
+    //     kaya1.0.1 → kaya1.0.1模组 例外同一判据，放行。
+    //   功能角色词（管理器/加载器/编译器/编辑器/框架/助手）：宣称了具体功能，
+    //     原文没有对应词就是凭空捏造功能，照旧拒。
+    const genericMap = {
+      '版本': /version|ver\b|v\d/i, '模组': /\bmods?\b/i, '插件': /plug\s*in/i,
+      '补丁': /patch|fix/i, '扩展': /extension|expand/i, '工具': /tool|util/i,
+      '汉化': /chinese|chn|\bcn\b|translat/i, '翻译': /translat/i, '合集': /collection|pack/i,
+      '包': /\bpack\b/i, '版': /version|\bv\d/i,
+    };
+    // F-022-83：roleMap 原表两头都缺 —— 中文侧没有 `载入器/启动器/安装器`（
+    //   `Il2CppInterop Loader → 载入器` 因「不是已知角色词」直接绕过本段放行）；
+    //   英文侧 `管理器` 只认 manager，不认 organizer（`UIExtensions Organizer → 管理器`
+    //   被当凭空捏造拒掉，而 Organizer 的通行译法就是「管理器」）。两侧补齐。
+    const roleMap = {
+      '管理器': /manager|organizer/i, '加载器': /loader|launcher/i, '编译器': /compiler/i,
+      '编辑器': /editor/i, '框架': /framework/i, '助手': /assistant|helper/i,
+      '载入器': /loader/i, '启动器': /launcher|starter/i, '安装器': /installer/i,
+    };
+    let allFiller = true, anySourced = false, fabricatedRole = false, fabricatedGeneric = 0;
+    let rest = zhOnly;
+    // F-022-78b（2026-12-08 二轮反向审计修）：原来每键只 replace 第一处，重复泛称会留残渣
+    //   → allFiller=false → 整条放行。实测 `UIExtensions管理器管理器`（残留第二个「管理器」）
+    //   `CommonLibSSE框架框架工具`、`Il2CppInterop版本版本管理器` 全部漏判。
+    //   改 split/join 全删（键本身是字面量，不需要转义）。
+    // F-022-84：原来 `anySourced` 是串级一刀切 —— 一个角色词对上源词，整条就豁免，
+    //   于是 `MBINCompiler → MBINCompiler编译器版本版本` 里的「版本版本」不再被查（实测放行）。
+    //   补 fabricatedGeneric 计数：**已经有真翻的部分**（anySourced）却还挂了凭空泛称 → 拒；
+    //   整串只有类别标签（anySourced=false）的 kaya/UIExtensions 形态不受影响。
+    for (const k of Object.keys(genericMap)) {
+      if (rest.indexOf(k) >= 0) {
+        rest = rest.split(k).join('');
+        if (genericMap[k].test(src)) anySourced = true; else fabricatedGeneric++;
+      }
+    }
+    for (const k of Object.keys(roleMap)) {
+      if (rest.indexOf(k) >= 0) {
+        rest = rest.split(k).join('');
+        if (roleMap[k].test(src)) anySourced = true;
+        else fabricatedRole = true;
+      }
+    }
+    if (rest.length > 0) allFiller = false;
+    // 只拒「凭空捏造功能角色」：中文全是泛称、原文无对应词、且其中含角色词。
+    //   拒：UIExtensions → UIExtensions管理器、Il2CppInterop → Il2CppInterop 加载器
+    //   放：UIExtensions → UIExtensions 汉化、UnityExplorer → UnityExplorer 工具（类别标签）
+    //       BepInEx Plugin → BepInEx 插件（原文有 Plugin）
+    //       MBINCompiler → MBINCompiler 编译器（原文含 Compiler）
+    //       Thunderstore Mod Manager → Thunderstore Mod Manager管理器（原文有 Manager）
+    // 「重复翻译」那类（最后这条）本轮**不做**：我试过三种写法，每种都会误杀
+    // MBINCompiler→编译器 这种「原文复合词 + 中文说明」的合法形态。收益小于风险，
+    // 按「同一问题第 2 次修不好立即停下」的纪律放弃，记进文档留待下次带数据再做。
+    if (allFiller && (fabricatedRole || (anySourced && fabricatedGeneric > 0))) return false; // S1b
+  }
   // 单参自判的补充规则：残留英文词里有「真词」（≥4 字母）就不算翻好。
   //   'VAXIS血迹物理效果v1.5.zip' 的 zip（3 字母）放行 —— 文件尾巴不是漏翻；
   //   'Wobbly 模组管理器' 的 Wobbly、'缺失的Gwent卡牌…' 的 Gwent 拒
@@ -1047,8 +1359,14 @@ function modNameOk(raw, out) {
   // 当成合格译文收养或跳过。故单参一律拒收压缩包尾巴：显示名本来就不该带文件名后缀；
   // 两参仍保留「原文自带后缀时放行」的例外，避免误杀 Cool Mod 2.0.zip 这类正常译名。
   // 本函数是全项目唯一一份验收实现，所有调用点自动生效，无需逐处改。
-  const extTail = /\.(zip|7z|rar)$/i;
-  if (extTail.test(zh) && (single || !extTail.test(src))) return false;
+  //   F-022-80c（2026-12-08 二轮反向审计修）：只认 zip|7z|rar 结尾，`杰洛特.tar.gz`、
+  //   `杰洛特.rar01`、`杰洛特.001` 这类分卷/双后缀都漏过去（单参和多参一起漏）。
+  //   F-022-85：`[0-9]{3}` 这么宽会把版本号当分卷咬 —— 语料实测命中
+  //   `NPCCode ExamplePacks For V1.004`（2 条），而 `.001/.002` 分卷的上一位绝不会是数字，
+  //   故数字段加「前一位非数字」的界；同时补 `.r00/.z01` 这类分卷写法。
+  const extTail = /\.(zip|7z|rar|tar\.gz|tgz|rar[0-9]+|zip[0-9]+|7z[0-9]+|r[0-9]{2}|z[0-9]{2})$/i;
+  const volTail = /(?<![0-9])\.[0-9]{3}$/;
+  if ((extTail.test(zh) || volTail.test(zh)) && (single || !(extTail.test(src) || volTail.test(src)))) return false;
   // R6（0.21 · F-021-16）：元话术泄漏。
   // 输入是纯缩写／纯版本号时模型「没内容可翻」，会把「这是译文」写进名字本身：
   // `SMAPI 2.5.5的中文译名`、`ArchiveXL译名`、`1.2.3的中文译名`、`SKSE64译名`。
@@ -1057,8 +1375,23 @@ function modNameOk(raw, out) {
   // 判据只认「译文／译名」两个词，**不碰「翻译」** —— `谷歌翻译` 这类是正当模组名。
   // 两参模式：原文本身含同样字样时对称放行（回填/复查场景）。
   // 单参模式：无法比对原文，含这两个词一律拒 —— 显示名里出现它们基本都是元话术。
-  const metaLeak = /译文|译名/;
+  // F-022-80b（2026-12-08 二轮反向审计修）：原来只认简体连写 `/译文|译名/`，
+  //   繁体（`杰洛特譯名`）和拆字（`杰洛特译 名`）都能穿透，heal 通道实测写回。
+  //   改成「译/譯 + 可选空白 + 文/名」，并加一条右界：后面紧跟汉字时不算元话术
+  //   （`译名对照`、`中文译名版` 这种是正常词，不是「这是译文」的元声明）。
+  //   F-022-86（第三轮自查修）：右界 `(?!汉字)` 只管「后面紧跟汉字」，元声明后接更多字
+  //   照样放 —— `译名如下`、`杰洛特的译文说明`、`中文译名一览`、`译名统一` 实测全放，
+  //   能落 dlname:。把元声明的尾巴显式列出：如/说明/一览/统一/备注/列表/简介/汇总/注释；
+  //   其余接汉字的（`译名对照`、`中文译名版`、`翻译文档`）仍放行。
+  //   夹缝也补：`译2名`/`译·名`/`译-名`/`译、名` 原来只吃空白。`意译名`/`音译名` 是正当词，左界排除。
+  //   F-022-89（全量审计第二轮）：尾巴表只写了简体 —— `譯文說明`/`譯名統一`/`譯名備註`/`譯計名`
+  //   实测 4 条全放（译/譯 已兼容、尾巴没兼容，等于繁体形态只做了一半）。补繁体尾巴：
+  //   說明/一覽/統一/備註/備注/簡介/匯總/註釋/註解。简体正例与繁体正例（`譯名對照`）都不受影响。
+  const metaLeak = /(?<![意音])(?:译|譯)[\s\u3000·・\-–—_、，。：:]*(?:\d+)?[\s\u3000·・\-–—_、，。：:]*[文名](?:(?:[\s\u3000·・\-–—_]*)(?:如|说明|說明|一览|一覽|统一|統一|备注|備註|備注|列表|简介|簡介|汇总|匯總|注释|註釋|註解)|(?![\u4e00-\u9fa5]))/;
   if (metaLeak.test(zh) && (single || !metaLeak.test(src))) return false;
+  // F-022-87：相邻重复泛称原来只在 heal 的 usable 里有闸，主通道没有 ——
+  //   `Geralt → 杰洛特版本版本` 主通道放行、heal 拒收，同一判据两种结论。
+  if (/(版本|模组|插件|补丁|扩展|工具|汉化|翻译|合集|管理器|加载器|编译器|编辑器|框架|助手)[\s\u3000]*\1/.test(zh)) return false;
   return true;
 }
 
@@ -1221,8 +1554,13 @@ function nameProbeIndex(state) {
     const lw = s.toLowerCase();
     // 0.18：同值异义（名字==版本）不进签名表，否则版本列文本会命中名字闸门被贴成中文
     if (metaClash && metaClash.has(lw)) return;
-    if (seen.has(lw)) return;
-    seen.add(lw);
+    // F-022-25（0.22）：去重键必须带 gameId/modId。原来只按小写名去重，两个游戏各装
+    // 同名模组（都叫 `Texture Pack`）时**第二个被直接丢弃** → 它的行永远英文。
+    // 同一游戏内同名的多条仍然只留第一条（那是同一条模组的多个字段形态，
+    // englishBaseNameOf 会把 modName / originalName / logicalFileName 都推一遍）。
+    const uq = lw + '\u0000' + (ref && ref.gameId ? String(ref.gameId) : '') + '\u0000' + (ref && ref.modId ? String(ref.modId) : '');
+    if (seen.has(uq)) return;
+    seen.add(uq);
     items.push({ en: s, kind, ref, zh: String(zh == null ? '' : zh).trim(), norm: normOf(s), toks: toksOf(s) });
   };
   try {
@@ -1324,7 +1662,9 @@ function nameProbeIndex(state) {
       for (const c of arr) if (pool.indexOf(c) < 0) pool.push(c);
     }
     let best = null;
+    let bestExact = null;
     let n = 0;
+    const sLw = s.toLowerCase();
     for (const c of pool) {
       let sub = true;
       for (const x of tset) if (c.toks.indexOf(x) < 0) { sub = false; break; }
@@ -1332,8 +1672,17 @@ function nameProbeIndex(state) {
       // 单 token 文本只认 ≥12 字母的长名（中文名 + 通用词尾巴放行）
       if (tt.length < 2 && tt[0].length < 12) continue;
       n++;
+      // F-022-26（0.22）：原来「取 en 最长者」当代表，两个模组共享长前缀 token 时
+      // （`X Remaster` vs `X Remaster HD`）短的那条永远选不上 → A 模组行显示 B 的译文。
+      // 先认**精确同名**（大小写归一后相等），它一定是本人；
+      if (c.en.toLowerCase() === sLw) { bestExact = c; continue; }
+      // 没有精确同名时，候选的 token 数必须与输入一致 —— 张冠李戴的形态一定是
+      // 「候选比输入多 token」（`… Remaster HD`），这条能把它们全挡掉。
+      // 宁可贴不上（退回英文/送模型），也不要贴另一条模组的译文。
+      if (c.toks.length !== tt.length) continue;
       if (!best || c.en.length > best.en.length) best = c;
     }
+    if (bestExact) return { it: bestExact, cands: n };
     return best ? { it: best, cands: n } : null;
   };
   const isName = (s) => findBest(s) !== null;
@@ -1429,23 +1778,14 @@ function nameTranslationOf(text) {
       }
     }
   }
-  // 0.18 两条链路分开：下载链路译文只写 `'dlname:' + key` 命名空间。
-  // 模组链路读裸键（上面三级全部）；只有裸键没命中才回退到下载命名空间，
-  // 这样下载行的中文照样能贴屏，但下载脏值**永远占不到模组视图会读的裸键**。
-  // 前缀字面量内联，不引模块级常量（沙箱抽本函数时不注入也能跑）。
-  if (v === undefined) {
-    const dlGet = (k) => (k && Object.prototype.hasOwnProperty.call(cache, 'dlname:' + k) ? cache['dlname:' + k] : undefined);
-    v = dlGet(t);
-    if (v === undefined) {
-      for (const dk of Object.keys(cache)) {
-        if (dk.indexOf('dlname:') === 0 && normKey(dk.slice(7)) === normKey(t)) { v = cache[dk]; break; }
-      }
-    }
-    if (v === undefined && typeof canonicalName === 'function') {
-      const ck = canonicalName(t);
-      if (ck && ck !== t) v = dlGet(ck);
-    }
-  }
+  // F-022-31（0.22）：**去掉裸键 → `dlname:` 的回退**。
+  // 原来这里在裸键三级全落空后主动扫 `dlname:` 前缀键，把下载链的译文贴到模组链 ——
+  // 与同函数的 `findCacheByStem@3816`（跳过 `^[a-z]+:` 前缀）口径相反，也违反 D2 精确对应：
+  // 快照实测 98 个 `dlname:` 键里 67 与裸键同名、其中 6 组**值不同**
+  // （`Majordomo`：dlname 是「大管家」、`<i1>Majordomo</i1>` 是「总管」），
+  // 于是已安装模组显示下载行脏译，而且右键「清裸键」清不掉（值本来就在另一个键里）。
+  // 下载行要读自己的命名空间，走 `dlNameCacheOf`（先 `dlname:` 再**单向**借裸键），
+  // DOM 的文件名贴名通道已经改成调它（dom-translator handleFileNameNode）。
   if (typeof v !== 'string' || !v || v === t) return null;
   if (!cacheLooksDone(t, v)) return null;
   return v;
@@ -1453,19 +1793,46 @@ function nameTranslationOf(text) {
 
 /** 下载链路专用查缓存：先读自己的 `dlname:` 命名空间，未中才**单向**借模组链路的
  *  裸键译文（D2 版本精确由调用方保证），绝不反向写回。
- *  0.18：与 `nameCacheOf` 分开，避免下载行收养/重翻去读、写模组视图的裸键。 */
+ *  0.18：与 `nameCacheOf` 分开，避免下载行收养/重翻去读、写模组视图的裸键。
+ *
+ *  F-022-71（0.22）：**顺序反了** —— 裸键（模组行）优先，`dlname:` 只做兜底。
+ *  病根：同一英文串在两条链各翻一次必然漂（真机 63 组键名逐字节相同，51 组值不同、
+ *  38 组实质用词不同：`Skip Movies` 影片/过场动画、`Sword FXRemaster` 剑特效/剑光效），
+ *  屏幕上是「下载行一个名、模组行另一个名」。质量打平（51 组 46 平/4 模组优/1 下载优）
+ *  → 问题纯粹是不一致，因此定模组行为唯一真源。
+ *  为什么必须在这里改：下载行的屏显是 DOM 层**从 cache.json 贴**的（downloadTargetOf 里
+ *  「状态层已是中文就什么都不写回」那条结案结论），读谁就是显示谁。
+ *  只做**精确键**（canonicalName 原串/规范串），不借 norm 索引与同族骨架 —— D2 版本精确，
+ *  否则下载行的 v1.2 会借到 v1.1 的译文。
+ *  写入侧的对应改动在 `applyTranslation`（裸键 → `dlname:` 单向铺回）：读取侧修存量，
+ *  写入侧保证不再产生分叉。方向永远只有一条，F-022-31 的反向禁令原样有效。 */
 function dlNameCacheOf(raw) {
   const t = String(raw == null ? '' : raw).trim();
   if (!t || !cache) return null;
+  const has = (k) => Object.prototype.hasOwnProperty.call(cache, k);
+  const pick = (v) => {
+    if (typeof v !== 'string' || !v || v === t) return undefined;
+    if (typeof cacheLooksDone === 'function' && !cacheLooksDone(t, v)) return undefined;
+    return v;
+  };
   let v;
-  if (typeof canonicalName === 'function') {
-    const ck = canonicalName(t);
-    if (ck && Object.prototype.hasOwnProperty.call(cache, 'dlname:' + ck)) v = cache['dlname:' + ck];
+  // 传进来本身就是命名空间键（`dlname:X`）→ 不再拼前缀，直接按精确键查（防 dlname:dlname:X 套娃）
+  const isNs = /^[a-z]+:/.test(t);
+  // ① 模组行裸键（唯一真源，只认精确键）
+  if (!isNs && typeof canonicalName === 'function') {
+    const ck0 = canonicalName(t);
+    if (ck0 && has(ck0)) v = pick(cache[ck0]);
   }
-  if (v === undefined && Object.prototype.hasOwnProperty.call(cache, 'dlname:' + t)) v = cache['dlname:' + t];
-  if (typeof v !== 'string' || !v || v === t) v = undefined;
-  if (v !== undefined && typeof cacheLooksDone === 'function' && !cacheLooksDone(t, v)) v = undefined;
+  if (v === undefined && !isNs && has(t)) v = pick(cache[t]);
   if (v !== undefined) return v;
+  // ② 下载命名空间（下载完还没安装 / 模组行还没翻时才用得上）
+  if (!isNs && typeof canonicalName === 'function') {
+    const ck = canonicalName(t);
+    if (ck && has('dlname:' + ck)) v = pick(cache['dlname:' + ck]);
+  }
+  if (v === undefined && !isNs && has('dlname:' + t)) v = pick(cache['dlname:' + t]);
+  if (v !== undefined) return v;
+  // ③ 精确键全落空才退回通用名链（同族骨架等宽松匹配排在最后，不越级）
   return typeof nameCacheOf === 'function' ? nameCacheOf(raw) : null;
 }
 
@@ -1516,7 +1883,9 @@ function cleanKeyForm(raw) {
 function canonicalName(text) {
   let s = String(text == null ? '' : text);
   // 零宽字符先去掉，再把空白折叠成单空格
-  s = s.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+  // F-022-20（0.22）：与 normKey / dom-translator 的 ZW_RE 同一份剥离集（逐字符一致），
+  // 补齐不可见运算符、软连字符、bidi 覆写、C0 控制符 —— 详见 normKey 上方注释。
+  s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, '').replace(/\s+/g, ' ').trim();
   if (!s) return '';
   // 压缩包后缀不是名字。**必须支持出现在中间**：
   // `VAXIS_Blood_Physics_v1.4.zip 13506 1.4 2026-10-07T20-54Z hw6Xp1` 这形态是
@@ -1528,21 +1897,55 @@ function canonicalName(text) {
   // 名字自带的版本（`ModSkillSlotPages Remaster 1.7a`、`Enemy Scaling Offset 1.2.0`）
   // 在名字段里，不受影响。
   const at = s.search(/\d\d\d\d-\d\d-\d\dT\d\d[-:]\d\d/);
+  // F-022-18（第二形态，0.22）：没有日期戳、但原串本身就是压缩包文件名
+  // （`SwordFXRemaster-9999.zip` / `Clean Water 13392 1.zip`）—— 上面两个分支都进不去，
+  // 尾巴 `-9999` 就原样留在规范键里；而 DOM 贴名查缓存走 fileStemOf 会把它剥掉，
+  // 于是「写侧键 ≠ 查侧键」，查不到缓存 → 交回模型把 fileId 揉进中文（`扩展包9999`）。
+  // 同样交给 fileStemOf（唯一实现）。判据要求**原串以压缩包后缀结尾**：
+  // 下载行形态的 `.zip` 在中段（`VAXIS_..._v1.4.zip 13506 1.4 2026-…`），不会误走这里。
+  if (at <= 0) {
+    const rawArchive = String(text == null ? '' : text).trim();
+    if (/\.(zip|7z|rar)$/i.test(rawArchive)
+      && typeof domTranslator !== 'undefined' && domTranslator
+      && typeof domTranslator.fileStemOf === 'function') {
+      const stem2 = String(domTranslator.fileStemOf(rawArchive, { requireArchive: false }) || '');
+      if (stem2) s = stem2;
+    }
+  }
   if (at > 0) {
-    const seg = s.slice(0, at).trim().split(' ').filter(Boolean);
-    // 日期戳前是「名字 + fileId + 版本」→ 剥 2 段。但**下载行常见形态没有 fileId**：
-    //   `<名字> <版本> <日期T时-分Z> <hash>.zip`  ← 只有 2 段
-    // 旧条件 `>= 3` 会直接跳过，于是日期戳和 hash 全留在规范键里 → 键永远查不到缓存
-    // （真机 2026-11-06：`ModjiggleRR中等级别 1 2026-10-06T14-20Z 6VaC3PeVm.7z` 一直显示
-    //   半中半英；`CWSO 1.4.5（亚洲语言版）1.4.5 2026-…` 同理）。
-    // 改成：2 段剥 1 段（版本），≥3 段仍剥 2 段（fileId + 版本）。
-    // 只有**带日期戳**才会走到这里，所以 `Enemy Scaling Offset 1.2.0` 这类真名字不受影响。
-    // 2 段分支必须确认第 2 段「长得像版本号」才剥：
-    //   `ModjiggleRR中等级别 1` → 第 2 段 `1` → 剥，键 `Modjiggle RR中等级别` ✅
-    //   `CWSO 1.4.5（亚洲语言版）1.4.5` → 第 2 段带中文括号 → **不剥**，
-    //   否则整段被吞掉只剩 `CWSO`（已验证过的副作用）。
-    if (seg.length >= 3) s = seg.slice(0, seg.length - 2).join(' ');
-    else if (seg.length === 2 && /^[vV]?\d+(\.\d+)*[a-z]?$/i.test(seg[1])) s = seg[0];
+    // F-022-18（0.22）：两种尾巴形态必须分开走，一套段剥规则两边跑必然对不上。
+    //   · 日期戳前紧贴**连字符**（`Cyberpunk 2077-1234-1-0-2026-10-24T…`）= Nexus 文件名形态。
+    //     原来这里按空格切段剥 2 段，对这条只会得到 `Cyberpunk 2077-1234-1-0`
+    //     （第 2 段 `2077-1234-1-0` 不像版本号 → 一段都不剥），而 DOM 贴名查缓存时
+    //     走的是 fileStemOf，得 `Cyberpunk 2077` → 写侧键与查侧键对不上 → 查不到缓存
+    //     → 交回模型把 fileId/版本揉进中文（`扩展包1234`），再写进 domCache 固化。
+    //     改成交给 fileStemOf（**唯一实现**，S-1 合并；它逐段剥 版本/fileId/hash）。
+    //   · 日期戳前是**空格** = 下载行形态（`… 1.4 2026-10-07T…Z hw6Xp1`），保持原来的
+    //     「按空格切段剥 1~2 段」—— fileStemOf 对这种形态会留下 `… .zip 13506`，更差。
+    const beforeStamp = at > 0 ? s.charAt(at - 1) : '';
+    const stemFromFile = (beforeStamp === '-'
+      && typeof domTranslator !== 'undefined' && domTranslator
+      && typeof domTranslator.fileStemOf === 'function')
+      ? String(domTranslator.fileStemOf(s, { requireArchive: false }) || '')
+      : '';
+    if (stemFromFile && stemFromFile !== s) {
+      s = stemFromFile;
+    } else {
+      const seg = s.slice(0, at).trim().split(' ').filter(Boolean);
+      // 日期戳前是「名字 + fileId + 版本」→ 剥 2 段。但**下载行常见形态没有 fileId**：
+      //   `<名字> <版本> <日期T时-分Z> <hash>.zip`  ← 只有 2 段
+      // 旧条件 `>= 3` 会直接跳过，于是日期戳和 hash 全留在规范键里 → 键永远查不到缓存
+      // （真机 2026-11-06：`ModjiggleRR中等级别 1 2026-10-06T14-20Z 6VaC3PeVm.7z` 一直显示
+      //   半中半英；`CWSO 1.4.5（亚洲语言版）1.4.5 2026-…` 同理）。
+      // 改成：2 段剥 1 段（版本），≥3 段仍剥 2 段（fileId + 版本）。
+      // 只有**带日期戳**才会走到这里，所以 `Enemy Scaling Offset 1.2.0` 这类真名字不受影响。
+      // 2 段分支必须确认第 2 段「长得像版本号」才剥：
+      //   `ModjiggleRR中等级别 1` → 第 2 段 `1` → 剥，键 `Modjiggle RR中等级别` ✅
+      //   `CWSO 1.4.5（亚洲语言版）1.4.5` → 第 2 段带中文括号 → **不剥**，
+      //   否则整段被吞掉只剩 `CWSO`（已验证过的副作用）。
+      if (seg.length >= 3) s = seg.slice(0, seg.length - 2).join(' ');
+      else if (seg.length === 2 && /^[vV]?\d+(\.\d+)*[a-z]?$/i.test(seg[1])) s = seg[0];
+    }
   }
   // 下划线是文件名的分词符，不是名字的一部分
   s = s.replace(/_+/g, ' ');
@@ -1553,6 +1956,23 @@ function canonicalName(text) {
   // 同理 REFramework / CWSO / VAXIS / UE5 全部原样保留。
   s = s.replace(/([a-z])([A-Z])/g, '$1 $2');
   return s.replace(/\s+/g, ' ').trim();
+}
+
+/** 记账键（F-022-17，0.22）：`rejectName`（写账）与 `isGivenUp`（查账）必须同一算法。
+ *
+ *  原来的分叉：`rejectName` 用 `canonicalName`（中文原样保留），`isGivenUp` 先查原键、
+ *  再转 `cacheKeyOf`（**拒中文返 `''`**）。状态层脏中文名退化成 base 送翻时，
+ *  账记在中文键上、检查时永远查不到 → 该条目**永不 given-up**，每次启动重试烧模型，
+ *  日志里反复刷 `name translation rejected`。
+ *
+ *  取 `canonicalName`（不拒中文）：中文脏名也要能记账。与 `cacheKeyOf` 的唯一差别
+ *  就是「不拒中文」—— 那个函数是**缓存键**，中文键写进去没意义；这个是**失败账**，
+ *  中文名恰恰是最该被记住的那类。
+ */
+function nameFailKeyOf(text) {
+  const raw = String(text == null ? '' : text).trim();
+  if (!raw) return '';
+  return typeof canonicalName === 'function' ? (canonicalName(raw) || raw) : raw;
 }
 
 /** 缓存键一次性规范化（升级迁移）。**不做这个，改键就是一次事故**：
@@ -1603,7 +2023,11 @@ function cacheKeyOf(text) {
   let key = raw;
   if (typeof canonicalName === 'function') {
     const c = canonicalName(raw);
-    if (c) key = c;
+    // F-022-46（0.22）：归一化后为空说明整串都是不可见字符/控制符 —— 那不是键，
+    // 必须返空。旧写法 `if (c) key = c;` 会把原始不可见串留在 key 里，
+    // 于是 `'\u200b\u2062'` 这种输入返回了不可见键，进缓存/记账链路就是一个隐形桶。
+    if (!c) return '';
+    key = c;
   }
   // CJK 正则用 typeof 守卫：audit2 / v9 的老沙箱只抽了本函数、没注 CJK 常量。
   const cjk = typeof CJK !== 'undefined' ? CJK : /[\u4e00-\u9fa5\u3400-\u4dbf]/;
@@ -1645,7 +2069,14 @@ function nameCacheOf(raw) {
   //    healStaleDisplayNames）都按 canonicalName 存，查询必须用同一个算法，
   //    否则「写进去查不到」= 清空缓存重翻后界面停在英文（2026-10-26 端到端演练 25/30）。
   //    typeof 守卫：refresh/audit4 的老沙箱只抽了本函数，没注 canonicalName。
-  if (typeof canonicalName === 'function') {
+  //    F-022-19（0.22）：**优先用 cacheKeyOf**，它 = canonicalName + 拒中文键。
+  //    原来这里直接用 canonicalName（不拒中文），于是缓存里混进来的一条中文键
+  //    「写侧非法（cacheKeyOf 返 ''）、读侧有效」—— 一处当有效译文贴屏、另一处
+  //    当不存在反复重翻，同一串两种判定。
+  if (typeof cacheKeyOf === 'function') {
+    const ck = cacheKeyOf(t);
+    if (ck && Object.prototype.hasOwnProperty.call(cache, ck)) v = cache[ck];
+  } else if (typeof canonicalName === 'function') {
     const ck = canonicalName(t);
     if (ck && Object.prototype.hasOwnProperty.call(cache, ck)) v = cache[ck];
   }
@@ -1667,6 +2098,9 @@ function nameCacheOf(raw) {
     }
   }
   if (typeof v !== 'string' || !v) return null;
+  // F-022-19（0.22）：第②③级按原串/清洗键直接查，中文原文会命中同串中文键，
+  // 读出「中文→中文」。那不是译文，判空让它走正常链路（源文已是中文 → 无需翻译）。
+  if (v.trim() === t) return null;
   if (!cacheLooksDone(v)) return null;   // 单参自判：半拉子不当译文
   return v;
 }
@@ -1741,6 +2175,39 @@ function versionTailOf(s) {
   //      `更高负重 - PTF - 2x` → `更高负重 - PTF -2x`（0.19.1 审计实录）。
   if (/^\d+[Kk]$/.test(m[1]) || /^\d{3,4}[pP]$/.test(m[1]) || /^\d+[xX]$/.test(m[1])) return '';
   return m[1];
+}
+
+// ---------- F-022-15：版本对齐的通用判据（两处借译共用） ----------
+// 病根：`versionTailOf` 只认「版本号在**结尾**」。可缓存键的真实形态是
+//   `ModSkillSlotPages Remaster 1.3.28 2.05 2025-06-01T10-00Z GpMW8t9md`
+// （版本号后面还跟着子版本/日期戳/hash），于是这里取不到版本 → 版本对齐整条失效 →
+// 1.3.28 的行理直气壮借到 1.2.4 的译文（违反 D2 零跨版本兜底）。
+// 判据改成「**第一个版本 token 相等**」而不是「挑出唯一版本号」也不是「有交集」：
+//   ① 两串各自抽出所有 `数字.数字[.数字…]` 形态的 token（日期戳 `2025-06-01`、
+//      纯整数、4K/1080p/2x 都不在这个形态里，天然被排除）；
+//   ② 去掉全 0 尾段再比（`1.0 ≡ 1.0.0`，与 nameBaseConflict 同一套 norm）；
+//   ③ 第一个 token 相等 = 可对齐；两边都有版本却不等 = 不可借；任一边没版本 = 无从判断。
+// 为什么不取「最后一个」：`… 1.3.28 2.05 …` 的末位是子版本号，两行常相同、主版本不同，
+// 取末尾会把「1.3 vs 1.2」判成一致 —— 正好漏掉要防的案子。
+// 为什么不用「有交集」：同上，2.05 会在两个版本之间制造假交集。
+function verNorm(t) {
+  const p = String(t).split('.');
+  while (p.length > 1 && p[p.length - 1] === '0') p.pop();
+  return p.join('.');
+}
+function versionTokensOf(s) {
+  const m = String(s == null ? '' : s).match(/\d+\.\d+(?:\.\d+)*/g);
+  return m ? m.map(verNorm) : [];
+}
+/** true = 版本对得上；false = 两边都有版本且互不相同（**禁止借译**）；null = 无从判断
+ *  只比**第一个**版本 token：`ModSkillSlotPages Remaster 1.3.28 2.05 …` 里第一个是
+ *  模组自己的版本、后面的 2.05 是 N 网文件附带的子版本号。两行的子版本号常常相同、
+ *  主版本不同 —— 用「有交集」判会把 `1.3 vs 1.2` 判成对得上，正好漏掉要防的案子。 */
+function versionAligned(a, b) {
+  const A = versionTokensOf(a);
+  const B = versionTokensOf(b);
+  if (!A.length || !B.length) return null;
+  return A[0] === B[0];
 }
 
 /** 族特征 token（版本号不算）：`Mod X 1.8` 与 `Mod X 1.9` 同族 */
@@ -2679,7 +3146,24 @@ function mergeRuntimeTerms() {
   rebuildKeepNames();
 }
 
+/** 英文原名（**唯一权威**）：与批量收集的 `englishBaseNameOf` 用同一份排序 + 净化。
+ *
+ *  F-022-24（0.22）收敛：原来这里自己写一套 `originalName || customFileName || modName || …`，
+ *  与 `englishBaseNameOf` 的 `modName → originalName → logicalFileName → name → fileName`
+ *  **顺序相反**，而且完全没有净化与降权，于是同一个模组在四个入口拿到四个 base：
+ *    · 他名污染（#28/A-01：同作者两包共用 meta.ini）→ 这里返回**另一个模组**的名字，
+ *      `unkeepName` / DOM 反查按这串去比，全落到别人身上；
+ *    · 整串键（`Clean Water 13392 1 2026-10-03T17-14Z GpMW8t9md`）原样返回 →
+ *      当缓存键/记账键时带脏尾巴，模型还会把 fileId 与日期翻进中文。
+ *  现在直接取 `englishBaseNameOf` 的第一位（含净化 + 降权 + 跨行重名判据），
+ *  只有它返回空（例如只有中文显示名）才退回旧的字段序 —— 那条兜底是给
+ *  「状态层只存了中文名」的老数据留的，不参与正常路径。
+ *  typeof 守卫：多个测试沙箱只抽本函数、没注 englishBaseNameOf → 退回旧行为。 */
 function rawNameOf(mod) {
+  if (typeof englishBaseNameOf === 'function') {
+    const bases = englishBaseNameOf(mod, (mod && mod.id) || '', null);
+    if (bases && bases.length && bases[0]) return bases[0];
+  }
   const a = (mod && mod.attributes) || {};
   return a.originalName || a.customFileName || a.modName || a.name || a.logicalFileName || a.fileName || (mod && mod.id) || '';
 }
@@ -2776,21 +3260,20 @@ function collectTargets(state, gameIdFilter) {
   return out;
 }
 
-/** 单条下载记录 → 待翻目标。
- *  ⚠ 取名字段口径**只认下面 `downloadShownNameOf` 这一份实现**（0.21 · F-021-30）：
- *  `modInfo.name` 优先、`nexus.fileInfo.name` 仅兜底。本注释 0.19 时代写的是
- *  「判据字段是 nexus.fileInfo.name」，与实现相反，已作废 —— 别再按它改代码。
- *  返回 null = 不需要翻。借译文规则（D2）：已安装条目只有在「版本尾巴对得上」时
- *  才借它的缓存译文，1.3 的行绝不拿 1.5 的译名。 */
-/** 下载行的名字：**只读 modInfo.name**，绝不拿 nexus.fileInfo.name 当判据。
+/** 下载行当前显示的名字：**读** `modInfo.name` 优先，为空才回退 `nexus.fileInfo.name`。
  *
- *  ★ 2026-10-26 第二次踩这个坑（PITFALLS P-NAME-03）：上一版为了「对齐界面字段」
- *  改成 fileInfo.name 优先，结果 raw 变成英文、状态层却被写成中文，
- *  Vortex 的 processAttributes 拿中文当 fileName 做 fuzzRatio → 写出
- *  `customFileName = "英文原名 - 中文译文"` 拼装名，整个模组列表炸开。
+ *  ⚠ 这是**读**口径；写口径是下面 `setDownloadShownName`（只写 `modInfo.name`）。两者别混。
+ *  F-022-24（0.22）复核：这段注释原来写着「只读 modInfo.name，绝不拿 fileInfo.name 当判据」，
+ *  与实现相反 —— 维护者照注释改代码就会把兜底分支删掉，于是 `modInfo.name` 为空的下载行
+ *  拿不到名字（既不入队也不收养，整行永远英文，而且没有任何日志）。
  *
- *  定论（0.16.2 就是对的）：modInfo.name 是安全字段，界面靠 DOM 层从 cache.json 贴。
- *  状态库只做「我翻过了没有」的判断依据，不承担显示职责。 */
+ *  为什么**读**可以兜底、**写**绝不能碰：
+ *   · 读 fileInfo.name 只是为了拿到「英文原名」当对照（`downloadTargetOf` 用它当 baseEn
+ *     做双参验收），界面显示仍由 DOM 层从 cache.json 贴；
+ *   · 写 fileInfo.name 会触发 Vortex 的 processAttributes：
+ *     customFileName = fuzzRatio < 50 ? 「modName - fileName」 : undefined
+ *     → 每个模组显示成「英文原名 - 中文译文」，整个列表炸开（PITFALLS P-NAME-03，
+ *     2026-10-26 第二次踩）。 */
 function downloadShownNameOf(f) {
   const mi = (f && f.modInfo) || {};
   const mn = String(mi.name == null ? '' : mi.name).trim();
@@ -2816,6 +3299,12 @@ function setDownloadShownName(dlId, zh) {
   }
 }
 
+/** 单条下载记录 → 待翻目标。
+ *  ⚠ 取名字段口径**只认 `downloadShownNameOf` 这一份实现**（0.21 · F-021-30）：
+ *  `modInfo.name` 优先、`nexus.fileInfo.name` 仅兜底。0.19 时代这里写的是
+ *  「判据字段是 nexus.fileInfo.name」，与实现相反，已作废 —— 别再按它改代码。
+ *  返回 null = 不需要翻。借译文规则（D2）：已安装条目只有在「版本尾巴对得上」时
+ *  才借它的缓存译文，1.3 的行绝不拿 1.5 的译名。 */
 function downloadTargetOf(f, modsRoot, force) {
   if (!f) return null;
   const mi = f.modInfo || {};
@@ -2875,6 +3364,24 @@ function downloadTargetOf(f, modsRoot, force) {
     const drift = !!baseEn && (
       (typeof glossaryDrifted === 'function' && glossaryDrifted(baseEn, disp))
       || (typeof lostToolTerms === 'function' && lostToolTerms(baseEn, disp).length > 0)
+      // F-022-71（0.22）：状态层显示名与缓存译文**不一致**也算漂移。
+      //   病根：下载行的中文是早先写进 `modInfo.name` 的，缓存后来按「模组行为准」
+      //   换成了另一个名字，但这条行永远不会再进管线 → 屏幕上一直挂着旧名
+      //   （真机 51 行：`Skip Movies` 下载行「跳过过场动画」/ 模组行「跳过影片」）。
+      //   放行后走 `dlHit` 套缓存（零模型），写完状态与缓存一致 → 下一轮不再漂移，自收敛。
+      //   ★ 比较前先去掉空白与标点：只差空格差别就反复 dispatch，等于每轮都改状态。
+      || (() => {
+        if (typeof dlNameCacheOf !== 'function') return false;
+        let c = null;
+        try { c = dlNameCacheOf(baseEn); } catch (e) { c = null; }
+        if (!c || c === disp) return false;
+        // ⚠ 注释与字符类里都不许出现字面引号、斜杠：测试沙箱按花括号配平抽本函数，
+        //   一见到单/双引号就错认成字符串起点 → 配平失败（记过的坑，别改回去）。
+        //   引号、斜杠、破折号一律用 \u 转义写。
+        const sq = (s) => String(s == null ? '' : s).replace(/[\s\u3000]/g, '')
+          .replace(/[（）()【】\[\]「」、,，.。:：;；\-\u2014_\u002f\u0027\u0022\u201c\u201d\u2018\u2019]/g, '').toLowerCase();
+        return sq(c) !== sq(disp);
+      })()
     );
     if (!force && !drift) return null;
     if (!baseEn) return null;
@@ -2952,6 +3459,14 @@ function collectDownloadTargets(state) {
 
   // 诊断（P-NAME-05）：哪些下载行「有英文原名、cache 却查不到译文」——这些行只能显示英文。
   // 打出来是为了确认缺的键长什么样（fileInfo.name 原样？还是得剥压缩包骨架？）。
+  // F-022-92（2026-12-08 全量审计）：诊断原先查的是 `nameTranslationOf` —— 那是**模组链路**
+  //  的读法，F-022-31 已经把「裸键 → dlname:」的回退拆掉，于是「译文只存在 dlname: 命名
+  //  空间」的行全被这条诊断算成 miss。真机 08:51 那次启动打出 `n:33`，样本 12 条里
+  //  11 条实测在 dlname: 里查得到（`ModSettingsMenuFix → 模组设置菜单修复`、
+  //  `ModSkillSlotPages Remaster 1.8 → 模组技能槽页面重制版1.8`）、第 12 条走裸键规范键
+  //  也查得到，真没译文的 0 条 —— 33 是**诊断自己查错命名空间**的假警报。
+  //  改法：按下载行真正贴屏用的读法查（dlNameCacheOf：裸键 → dlname:），再兜底到模组链路，
+  //  剩下的才是「这行真的只能显示英文」。
   try {
     const miss = [];
     for (const dlId of Object.keys(files)) {
@@ -2959,9 +3474,14 @@ function collectDownloadTargets(state) {
       const mi = f.modInfo || {};
       const en = String((((mi.nexus || {}).fileInfo) || {}).name || '').trim();
       if (!en || CJK.test(en)) continue;
+      const dlZh = typeof dlNameCacheOf === 'function' ? dlNameCacheOf(en) : null;
+      if (dlZh) continue;
       if (nameTranslationOf(en)) continue;
-      const zh = String(mi.name == null ? '' : mi.name).trim();
-      miss.push({ en: en.slice(0, 60), zh: zh.slice(0, 24) });
+      // 第三层（F-022-92 自审补）：`downloadShownNameOf` 优先取 `modInfo.name`，它已是中文
+      //   就说明这一行**屏幕上已经不是英文**，与缓存查不查得到无关 —— 再计进 miss 仍是假警报。
+      const stateZh = String(mi.name == null ? '' : mi.name).trim();
+      if (stateZh && CJK.test(stateZh)) continue;
+      miss.push({ en: en.slice(0, 60), zh: stateZh.slice(0, 24) });
     }
     if (miss.length) log('info', 'dl name miss', { n: miss.length, sample: miss.slice(0, 15) });
   } catch (e) { /* 诊断失败不影响主流程 */ }
@@ -2979,6 +3499,10 @@ const FAIL_LABEL = {
   nocjk: '没译成中文',
   half: '仍夹英文',
   write: '写不进列表',
+  // F-022-16（0.22）：core 的 `_rejects` 明确判过「这条输出格式不可用」
+  // （伪标签不配对 / 占位符丢 / BBCode 坏）。它与「模型不肯翻」是两种病，
+  // 提示里必须分开说，否则用户只看到「N 条没译成中文」而去重装模型。
+  format: '格式被拒',
 };
 /** 失败原因一句话，只报数量最多的两项；拿不到原因就返回空串，调用方只报条数。 */
 function failCauseText(tally) {
@@ -3219,6 +3743,20 @@ function applyTranslation(item, zh, opts) {
   if (ckOk) {
     cache[ckOk] = clean;
     clearNameFail(ckOk);       // 成功了就销账，别让 7 天前的败绩继续挡着
+    // F-022-71（0.22）：模组行是唯一真源，写完必须**单向**铺回下载命名空间。
+    //   病根：同一条英文串被两条链各翻一次 —— 下载链写 `dlname:`、模组链写裸键，
+    //   两次模型调用必然漂。真机快照 90 个 `dlname:` 键里 63 组键名逐字节相同、
+    //   其中 51 组值不同、38 组是实质用词不同（`Skip Movies` 影片/过场动画、
+    //   `Auto Parry Arrows` 招架/格挡、`Sword FXRemaster` 剑特效/剑光效），
+    //   屏幕上是「下载行一个名、模组行另一个名」。
+    //   客观打分（D:\测试临时文件夹\score-dlname-pairs.cjs，51 组）：
+    //   打平 46 / 模组行优 4 / 下载行优 1 → 两条链质量等价，问题纯粹是不一致，
+    //   因此选模组行做真源（模组链多走 modNameOk + 术语遮蔽 + unifyFamilyName）。
+    //   ⚠ 方向硬约束：只允许 裸键 → `dlname:`。反向（F-022-31）会把下载行脏值
+    //   贴到已安装模组上，那次修复与这条互不冲突、也不许互相替代。
+    //   只在真有译文时才写（clean === raw 是「无需翻译/保英文」，写进去只是脏键，
+    //   而且 `cacheLooksDone` 只认含中文的值，写了也读不出来）。
+    if (clean !== item.raw) cache['dlname:' + ckOk] = clean;
   }
   return true;
 }
@@ -3245,6 +3783,23 @@ function applyDownloadTranslation(item, zh) {
   }
   lastApplyFail = 'blank';
   if (!clean) return false;
+  // F-022-71（0.22）：同一条英文串只要模组行已有合格译文，下载行一律采用它。
+  //   这条是「模组行 = 唯一真源」在**乱序写入**下的保证：
+  //   「清空缓存并全部重翻」会让两条链同时产出新译文、谁先落盘不确定
+  //   （forceAll 分支还会先 dropTranslation('dlname:')），没有这一步，
+  //   两次改写就会把刚统一的两个键再拆开。
+  //   ★ 位置必须在下面 `clean === item.raw` 之前：模型照抄（refused/echo）时
+  //   旧分支走「无需翻译」早退，会把模组行已有的译文白扔掉。
+  //   ★ 只读精确键、只认合格译文（cacheLooksDone = 含中文且不等于原文），
+  //   不借同族骨架 —— D2 版本精确。
+  try {
+    const ckTwin = typeof cacheKeyOf === 'function' ? cacheKeyOf(String(item.raw || '').trim()) : '';
+    const twin = ckTwin && cache && !/^[a-z]+:/.test(ckTwin) ? cache[ckTwin] : undefined;
+    if (typeof twin === 'string' && twin && twin !== item.raw
+      && (typeof cacheLooksDone !== 'function' || cacheLooksDone(String(item.raw || '').trim(), twin))) {
+      clean = twin;
+    }
+  } catch (e) { /* 取不到就按模型输出走，行为同旧 */ }
   // 译文=原文 = 无需翻译：不写 Vortex 状态，只标记缓存（同 applyTranslation）
   // 译文=原文：与 applyTranslation 同一口径（名单内=成功不写缓存 / 待翻英文原样退回=失败）
   if (clean === item.raw) {
@@ -3374,6 +3929,12 @@ function refreshRuntimeConfig() {
   if (raw && typeof raw === 'object') {
     for (const k of Object.keys(cfg)) delete cfg[k];
     Object.assign(cfg, raw);
+    // F-023-01：出厂 config.json 没有 extraBody 键（三项为空约束），从盘重建后
+    // cfg.provider.extraBody 会是 undefined。显式回填空串，保证配置形状稳定、
+    // UI 与翻译层读到的都是明确值，不依赖各处 || 兜底。
+    if (cfg.provider && typeof cfg.provider === 'object' && !('extraBody' in cfg.provider)) {
+      cfg.provider.extraBody = '';
+    }
   } else {
     log('warn', 'config read fail; keep runtime cfg', { file: 'config.json' });
   }
@@ -3502,12 +4063,22 @@ async function translate(list, opts) {
     // 同步执行（applyTranslation 无 await），并发车道交错也不会重复贴同一条。
     const why = {};
     const appliedIdx = new Set();
+    // F-022-16（0.22）：失败原因按条目记一份，方便事后把「格式拒收」从
+    // 「没译成中文」里摘出来（core 的 _rejects 要等 translateConcurrently 返回才有，
+    // 按组回调那时还拿不到 —— 所以只能事后对账）。
+    const failedIdx = new Set();
+    const failWhy = new Map();
     const applyOne = (k, zh) => {
       if (k < 0 || k >= pending.length || appliedIdx.has(k)) return;
       appliedIdx.add(k);
       if (applyTranslation(pending[k], zh)) {
         if (appliedDisplayed(pending[k])) applied++; else cacheOnlyOk++;
-      } else { failed++; why[lastApplyFail] = (why[lastApplyFail] || 0) + 1; }
+      } else {
+        failed++;
+        failedIdx.add(k);
+        failWhy.set(k, lastApplyFail);
+        why[lastApplyFail] = (why[lastApplyFail] || 0) + 1;
+      }
     };
     const onGroupDone = (idxs, vals) => {
       for (let k = 0; k < idxs.length; k++) {
@@ -3543,6 +4114,23 @@ async function translate(list, opts) {
       if (!appliedIdx.has(k)) {
         try { applyOne(k, results[k]); } catch (e) { /* 单条失败不拖垮整批 */ }
       }
+    }
+    // F-022-16（0.22）：对账 core 的格式拒收清单 —— 撤掉误记的 give-up 账，
+    // 并把失败原因从「没译成中文」改标成「格式被拒」（两种病，提示文案要分开）。
+    const rejSet = consumeRejects(results, texts);
+    let formatRejected = 0;
+    if (rejSet.size) {
+      for (const k of Array.from(failedIdx)) {
+        const raw = String((pending[k] && pending[k].raw) || '');
+        if (!rejSet.has(raw)) continue;
+        const w = failWhy.get(k);
+        if (w && why[w] > 0) why[w]--;
+        if (w === 'format') continue;
+        failWhy.set(k, 'format');
+        why.format = (why.format || 0) + 1;
+        formatRejected++;
+      }
+      if (formatRejected > 0) log('info', 'format rejected', { n: formatRejected, applied, failed });
     }
     saveJson(CACHE_PATH, cache, 'translate done');
     // F-019-22：把本轮实际档位写进日志，部署后云端/本地真机直接可核，不用猜
@@ -3746,6 +4334,14 @@ function nothingToTranslate(name) {
   // EnemyMoveset / BellumCivile…「不在词库」不等于「不可翻」，这条判据从根上就站不住。
   // 正确解法在验收侧（见 rejectName）：原文可翻词 ≤1 时放行「原文 + 中文后缀」，
   // 让 kaya1.0.1 → kaya1.0.1模组 能落地，同时 SmartHunter 照样照翻。
+  // F-022-14（0.22）：residueWords 只按 `[A-Za-z0-9]` 切词，纯西里尔/谚文/假名名（`Ведьмак 3 — Кровь и Вино`、
+  // `고해상도 텍스처 팩`）会算出 0 个残留词 → 判「无需翻译」直接跳过；而 DOM/UI 链用的是
+  // core 的 `hasWord`（认这些文字区块）→ 会翻。同一模组一处中文一处英文。
+  // 判据取 core 的模块级单点（typeof 守卫：沙箱抽本函数时 core 可能不在作用域）。
+  let nonLatin = null;
+  if (typeof NON_LATIN_WORD_RE !== 'undefined') nonLatin = NON_LATIN_WORD_RE;
+  else if (typeof core !== 'undefined' && core && core.NON_LATIN_WORD_RE) nonLatin = core.NON_LATIN_WORD_RE;
+  if (nonLatin && nonLatin.test(s)) return false;
   return residueWords(s.replace(/_+/g, ' ')).length === 0;
 }
 
@@ -3800,23 +4396,21 @@ function findCacheByStem(key) {
   const k = String(key == null ? '' : key);
   const st = stemTokens(k);
   if (!st.length) return '';
-  // 版本对齐用的「本键出现过的版本串」：空白切分保留 `1.8` 整体（缓存键的版本
-  // 尾巴带点，只按非字母数字切会把 1.8 拆成 1/8，对齐永远不命中 —— refresh 11-6 实录），
-  // 再补一份纯字母数字切分（`1-8` 横线式键形）。
-  const words = new Set();
-  for (const w of k.replace(/_+/g, ' ').split(/\s+/)) {
-    const t = String(w || '').trim().toLowerCase();
-    if (!t) continue;
-    words.add(t);
-    for (const w2 of t.split(/[^A-Za-z0-9]+/)) if (w2) words.add(w2);
-  }
+  // F-022-15（0.22）：原来这里先攒一份「本键出现过的词」集合，用来判「缓存键结尾的
+  // 版本号是否出现在本键里」。缓存键的真实尾巴是「版本 + 子版本 + 日期戳 + hash」，
+  // 那条正则在真机上永远落空 → 校验整条被跳过。现在改走 versionAligned，这份词集合
+  // 已无用（保留会白白每个键切一遍），一并删掉。
   for (const ck of Object.keys(cache)) {
     // 0.18：同族骨架自愈只在模组链路内部借译文。下载命名空间（dlname:xxx）不能
     // 反向供给模组行 —— 单向借用只允许 downloads 读 mods，反过来就破坏链路分离。
     if (/^[a-z]+:/.test(ck)) continue;
     if (commonTokenPrefixLen(st, stemTokens(ck)) < 12) continue;
-    const cv = /(?:^|[\s_\-–—(（])(v?\d+(?:\.\d+)*[a-z]?)$/i.exec(String(ck).trim());
-    if (cv && !words.has(cv[1].toLowerCase())) continue;
+    // F-022-15（0.22）：版本对齐改走 versionAligned（配对子集判据）。
+    // 原来这里是「缓存键**以版本号结尾**才校验，否则整条跳过」—— 缓存键的真实尾巴
+    // 是「版本 + 子版本 + 日期戳 + hash」，那个正则永远落空，于是**零校验**地借了
+    // 任意同族条目的译文（1.3.28 借到 1.2.4，安装后名字当场变脸）。
+    // 现在：两边都有版本却零交集 → 直接跳过，绝不当兜底（D2 零跨版本兜底）。
+    if (versionAligned(k, ck) === false) continue;
     const v = cache[ck];
     if (typeof v !== 'string' || !v || !CJK.test(v)) continue;
     if (!modNameOk(ck, v)) continue;
@@ -3838,9 +4432,20 @@ function isGivenUp(key) {
   // 兼容旧账：0.16.3 之前记账键是原始名字串（没规范化），键换成 canonicalName 后
   // 那些账会集体「查不到」→ 该退让的条目又开始无限重试。带前缀的（sh:/dl:）不归一化，
   // 它们是显示名不是原名，交给 canonicalName 会被剥掉日期/后缀变成另一个键。
-  if (/^[a-z]+:/.test(k) || typeof cacheKeyOf !== 'function') return false;
-  const ck = cacheKeyOf(k);
-  return !!ck && ck !== k && live(ck);
+  if (/^[a-z]+:/.test(k)) return false;
+  // F-022-17（0.22）：主查账键与 `rejectName` 同一算法（nameFailKeyOf，**不拒中文**）——
+  // 状态层脏中文名退化成 base 送翻时，账记在中文键上，原来这里转 cacheKeyOf 得 ''，
+  // 永远查不到 → 永不 given-up、每次启动重试烧模型。
+  if (typeof nameFailKeyOf === 'function') {
+    const nk = nameFailKeyOf(k);
+    if (nk && nk !== k && live(nk)) return true;
+  }
+  // 再试 cacheKeyOf（拒中文）：0.21 及更早版本可能按缓存键记过账，留着才能读出老账。
+  if (typeof cacheKeyOf === 'function') {
+    const ck = cacheKeyOf(k);
+    if (ck && ck !== k && live(ck)) return true;
+  }
+  return false;
 }
 function bumpNameFail(key, model, name) {
   const k = String(key == null ? '' : key);
@@ -3862,6 +4467,34 @@ function bumpNameFail(key, model, name) {
   nameFail[k] = e;
   saveJson(NAME_FAIL_PATH, nameFail, 'nameFail bump');
   return e.n;
+}
+
+/** F-022-16（0.22）：消费 core 的 `_rejects`（格式拒收清单）。
+ *
+ *  病根：core 对「伪标签不配对 / 占位符丢 / BBCode 坏」这类输出走 `markReject(src)`，
+ *  **把原文当结果返回**并记进 `_rejects`。index 侧四个调用点一个都没读这份清单
+ *  （全文件 `_rejects` = 0），于是原文被当成「模型照抄」→ `rejectName` 记 give-up 账
+ *  → 试满 NAME_FAIL_MAX 次封杀 7 天。用户点几次没反应、7 天内不再重试，
+ *  而真实原因是格式，不是「模型不肯翻」。
+ *
+ *  返回值：被拒原文的 Set（供调用方把失败原因从「没译成中文」改标成「格式被拒」）。
+ *  副作用只有一个：**撤掉本轮误记的 give-up 账**（只对清单里、且在本批原文里的条目），
+ *  保证「格式问题」不会被算成模型能力问题。文案、计数由调用方各自决定 ——
+ *  这里不碰 failed/applied，避免两套口径打架。 */
+function consumeRejects(results, texts) {
+  const out = new Set();
+  const set = results && results._rejects;
+  if (!set || typeof set.forEach !== 'function') return out;
+  const batch = new Set((texts || []).map((t) => String(t == null ? '' : t)));
+  set.forEach((r) => {
+    const s = String(r == null ? '' : r);
+    if (!s) return;
+    out.add(s);
+    if (!batch.has(s)) return;
+    // 只销「刚记上的那种账」：clearNameFail 内部按原串 + 规范键两种形态删
+    try { if (typeof clearNameFail === 'function') clearNameFail(s); } catch (e) { /* 清账失败不影响翻译 */ }
+  });
+  return out;
 }
 
 /** 成功就销账：否则一条条目失败 3 次后即使后来翻好了，7 天内仍按 given-up 挡着。 */
@@ -3893,9 +4526,11 @@ function clearNameFail(key) {
  *  日志名保持原样（`name translation rejected` / `download name translation rejected`），
  *  测试按这两个字符串断言。 */
 function rejectName(raw, got, where) {
-  const key = typeof canonicalName === 'function'
-    ? canonicalName(raw)
-    : String(raw == null ? '' : raw).trim();
+  // F-022-17（0.22）：记账键统一走 nameFailKeyOf（= canonicalName 但不拒中文），
+  // 与 `isGivenUp` 的查账算法逐字一致 —— 两边各写一份必然漂移，0.21 就是这个坑。
+  const key = typeof nameFailKeyOf === 'function'
+    ? nameFailKeyOf(raw)
+    : (typeof canonicalName === 'function' ? canonicalName(raw) : String(raw == null ? '' : raw).trim());
   let n = 0;
   if (key) n = bumpNameFail(key, cfg && cfg.provider && cfg.provider.model);
   log('warn', where === 'dl' ? 'download name translation rejected' : 'name translation rejected', {
@@ -3912,48 +4547,6 @@ function camelSplitWord(w) {
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .trim();
-}
-
-/** 词级补翻的模型调用：一批英文词 → 一行一个中文。逻辑与 gate-e2e 的复本对拍。
- *
- *  F-019-21：这是**第二条直发 /chat/completions 的链路**（另一条是 llmTranslate）。
- *  旧实现 max_tokens 从 160 起、只读 message.content，思考型云端模型同样会
- *  「HTTP 200 + content:"" + finish_reason:length」→ 静默 return []（词补不上、还白烧一次）。
- *  按「同一语义多入口逐一对齐」铁律，复用 core 的三个自包含函数，不在本文件写第二份判据。
- *  这条链路不探测窗口（只发一次短请求），room 用保守常量；max_tokens 只是上限，
- *  不会真生成这么多，本地非思考模型零成本。失败仍保持原来的静默 return []。 */
-async function translateWords(words) {
-  const list = (words || []).map((w) => String(w == null ? '' : w).trim()).filter(Boolean);
-  if (!list.length) return [];
-  const p = (cfg && cfg.provider) || {};
-  const base = String(p.baseUrl || '').replace(/\/+$/, '');
-  const model = String(p.model || '');
-  if (!base || !model) return [];
-  const want = list.length * 32 + 80;
-  const outTokens = core.outBudgetOf(want, 30000);
-  const mkBody = (tokens) => JSON.stringify({
-    model,
-    messages: [{ role: 'system', content: WORD_PROMPT }, { role: 'user', content: list.join('\n') }],
-    temperature: 0.2,
-    max_tokens: tokens,
-  });
-  const headers = Object.assign({ 'Content-Type': 'application/json' }, p.apiKey ? { Authorization: 'Bearer ' + p.apiKey } : {});
-  try {
-    let r = await core.httpRequest(base + '/chat/completions', 'POST', headers, mkBody(outTokens), 60000);
-    if (!r || r.status < 200 || r.status >= 300) return [];
-    let parsed = null;
-    try { parsed = core.readChatCompletion(JSON.parse(r.body)); } catch (e) { return []; }
-    const bigger = core.shouldRetryEmpty(parsed, outTokens, 30000);
-    if (bigger) {
-      r = await core.httpRequest(base + '/chat/completions', 'POST', headers, mkBody(bigger), 60000);
-      if (!r || r.status < 200 || r.status >= 300) return [];
-      try { parsed = core.readChatCompletion(JSON.parse(r.body)); } catch (e) { return []; }
-    }
-    const txt = String(parsed.content || '').trim();
-    return txt.split(/\r?\n/)
-      .map((s) => s.replace(/^\s*\d+\s*[.、)．]\s*/, '').replace(/^["'\s]+|["'\s]+$/g, '').trim())
-      .filter(Boolean).slice(0, list.length);
-  } catch (e) { return []; }
 }
 
 /** 词级补翻：把译文里残留的英文词逐个翻掉（驼峰词先拆开）。
@@ -4048,7 +4641,21 @@ async function translateAllFresh(want, dlIds, opts) {
   //   keepExisting=false → 强制重翻：先删译文再翻，一个不留
   const keepExisting = !!(opts && opts.keepExisting);
   if (running) {
-    notify({ id: 'modname-zh-busy', type: 'info', displayMS: 6000, title: '正在翻译中', message: '等这一轮跑完再点' });
+    // F-022-50（真机 2026-11-28 11:50:40）：自动版本重建走 quiet:true，撞上启动期翻译时
+    // 这里是唯一会说话的地方。但旧文案「等这一轮跑完再点」是给手点用户写的——自动重建
+    // 根本没人点，用户看到只会以为自己误触了什么。
+    // 所以自动路径（quiet+manual，全库只有 tryRebuild 一处）单独给一条交代：
+    // 说清是系统在让路、不用管。文案故意不写「一分钟后」：tryRebuild 只在 attempt<2
+    // 才排 60s 重试，最后一次撞锁留标志等下次启动，写死时间就是谎话（反向审计发现）。
+    // 手动路径文案保持原样。
+    if (quiet && manual) {
+      notify({
+        id: 'modname-zh-rebuild-wait', type: 'info', displayMS: 12000,
+        title: '正在等翻译腾空', message: '版本重建撞上正在跑的翻译，这一轮先让路，不用管它',
+      });
+    } else {
+      notify({ id: 'modname-zh-busy', type: 'info', displayMS: 6000, title: '正在翻译中', message: '等这一轮跑完再点' });
+    }
     return { applied: 0, failed: 0, error: '正在翻译中，等这一轮跑完再点' };
   }
   running = true;
@@ -4231,7 +4838,14 @@ async function translateAllFresh(want, dlIds, opts) {
         for (const nd of [b0, cacheKeyOf(b0)]) {
           if (nd && cache['dlname:' + nd] !== undefined) dropTranslation('dlname:' + nd);
         }
-        // 与模组链同款：强制重翻不吃放弃名单（用户点它就是要求再来一遍）
+        // F-022-29（0.22）：与模组链对称补 `nothingToTranslate` 守卫。
+        // 模组链在 forceAll 之前就无条件跑这条（见上面 `if (nothingToTranslate(r.base)) continue;`），
+        // 下载链原来没有 —— 用户点「清空缓存并全部重翻」时，UE4SS / REFramework 这类
+        // **整名都是不可译专名**的下载行照样送模型，模型只能照抄 → 验收拒 → 记一次假失败
+        // → 累积到 NAME_FAIL_MAX 后触发 `modelDown`，把模型误判成离线暂停重试。
+        // 注意这里**不**补 isGivenUp：forceAll 的语义就是「用户要求再来一遍」，
+        // 按放弃名单跳过会得到 todo:0，看起来像「清了缓存也不翻」（与模组链 `!manual` 同口径）。
+        if (nothingToTranslate(b0)) { skipped++; continue; }
         dlList.push({ dlId: id, raw: b0 });
         continue;
       }
@@ -4290,6 +4904,9 @@ async function translateAllFresh(want, dlIds, opts) {
       const retry = [];
       const retryWhy = [];        // 与 retry 同下标的失败原因：重试救回来时要把它从统计里扣掉
       const why = {};
+      // F-022-16（0.22）：先把 core 的格式拒收清单收下来（顺带撤掉误记的 give-up 账），
+      // 下面统计失败原因时据此把「格式被拒」与「模型不肯翻」分开。
+      const rejMain = consumeRejects(results, texts);
       // 0.18 修复（用户 2026-11-09 真机实锤：CNS 后缀整批消失 / Summer Hoodie 显示名带 fileId）：
       // 同一模组的多个候选名都会进批次（N 网名 + 内部文件名 + 键派生…），都翻成都 apply ——
       // 批次顺序里排后面的（内部文件名）后应用，把排前面的（N 网名）刚贴好的显示名**覆盖**掉：
@@ -4316,8 +4933,10 @@ async function translateAllFresh(want, dlIds, opts) {
         else {
           failed++;
           retry.push(item);
-          retryWhy.push(lastApplyFail);
-          why[lastApplyFail] = (why[lastApplyFail] || 0) + 1;
+          // F-022-16：core 判过「格式不可用」的条目单独归因（不是模型不肯翻）
+          const w0 = rejMain.has(String(item.raw || '')) ? 'format' : lastApplyFail;
+          retryWhy.push(w0);
+          why[w0] = (why[w0] || 0) + 1;
         }
       }
       // ── 失败条目单独重试一次 ────────────────────────────────────────────
@@ -4338,6 +4957,8 @@ async function translateAllFresh(want, dlIds, opts) {
         } finally {
           hr.end();
         }
+        // F-022-16：重试批也要对账格式拒收（核心的 _rejects 会随重试结果再挂一份）
+        const rejOnce = consumeRejects(once, rTexts);
         for (let k = 0; k < retry.length; k++) {
           const item = retry[k];
           const isDlR = !!item.dlId;
@@ -4352,6 +4973,12 @@ async function translateAllFresh(want, dlIds, opts) {
             if (!isDlR && !cacheOnlyR) doneMods.add(modKeyOf(item));
             const w = retryWhy[k];
             if (w && why[w] > 0) why[w]--;   // 重试救回来了，这次失败不该再出现在原因统计里
+          } else if (rejOnce.has(String(item.raw || '')) && retryWhy[k] !== 'format') {
+            // F-022-16：重试仍被格式拒收 → 归到「格式被拒」（单条重发最能暴露格式病）
+            const w = retryWhy[k];
+            if (w && why[w] > 0) why[w]--;
+            retryWhy[k] = 'format';
+            why.format = (why.format || 0) + 1;
           }   // 重试救回来的算成功，不再计入失败数
         }
       }
@@ -4694,6 +5321,43 @@ function englishBaseNameOf(mod, modId, dupSet) {
  *  并尊重「保留英文」名单。返回 '' = 没有可用译文（调用方保持现状 / 交给翻译流程）。
  *  两处同步链（translateAllFresh 内联块 + syncAllDisplayNamesFromCache）**共用本函数**，
  *  避免「同一判据两份实现」的老坑；以前两份各自 for 循环，改一处必漏另一处。 */
+/** 自愈覆盖护栏（F-022-59，2026-12-08 真机实证 3 条「好译文被改成坏译文」）。
+ *
+ *  `syncAllDisplayNamesFromCache` 只会「挑一个有缓存的候选贴上去」，它**没有能力
+ *  判断哪个译文更好**。于是三条真机实录里，一个本来正确、带描述信息的显示名
+ *  被另一个文件/另一份候选的译文整条盖掉：
+ *    `Kaya裸腿`            → `卡娅1.0.1`        （换成了版本号形态）
+ *    `剑星区块ID工具`      → `剑星块ID工具exe`  （丢了「区」还多了 exe）
+ *    `A70竞速者高速飞驰（CNS）` → `A70赛车高速鞋高版（CNS）`（同页面另一个文件的名字）
+ *
+ *  三条护栏，只在「候选里已经有译文」时才可能拦住 dispatch：
+ *   R1 现有显示名本身就等于某个候选的缓存译文 → 它已是合法译文，不是陈旧名；
+ *   R2 现有显示名不含拉丁字母（纯中文）→ 已经翻好了，剩的只是「哪份更好」，
+ *      heal 判不了，宁缺不错；
+ *   R3 有效候选（调用方已跳过降权/保英文）之间存在**互不相同**的译文 →
+ *      候选池本身在打架，猜错就是整条名字变脸，宁缺不错。
+ *
+ *  不影响 heal 的本职：显示名是中文、候选**全无缓存**（静默消失那条路径）时
+ *  `pickBaseTranslation` 本来就返回 ''，走不到这里的 dispatch。
+ *  返回非空字符串 = 拦下的理由（写进 `heal skip` 日志），空串 = 放行。 */
+function healGuardReason(disp, cands, zh) {
+  const d = String(disp == null ? '' : disp);
+  const list = Array.isArray(cands) ? cands : [];
+  if (!d) return '';
+  if (list.some((c) => c && c.zh === d)) return 'own-translation';       // R1
+  if (!/[A-Za-z]/.test(d)) return 'pure-cjk';                            // R2
+  const uniq = new Set(list.map((c) => (c && c.zh) || '').filter(Boolean));
+  if (uniq.size > 1) return 'candidate-conflict';                        // R3
+  // R4：新译文的汉字数比现有显示名**更少** → 覆盖只会丢信息。
+  // 真机 `剑星区块ID工具` → `剑星块ID工具exe`：丢了「区」、还多了没剥干净的 exe 尾巴。
+  // 不能用「汉字更多就更好」反推（`A70赛车高速鞋高版` 字更多却是错的），
+  // 这条只做**单向下界**：不让人把信息改少。
+  const cjkN = (s) => (String(s == null ? '' : s).match(/[\u4e00-\u9fff]/g) || []).length;
+  const want = String(zh == null ? '' : zh);
+  if (want && cjkN(d) > 0 && cjkN(want) < cjkN(d)) return 'info-loss';   // R4
+  return '';
+}
+
 function pickBaseTranslation(bases) {
   const sus = (bases && bases.suspect) || null;
   for (const b of (bases || [])) {
@@ -4726,17 +5390,35 @@ function hitFromDownload(state, modsRoot, id) {
       if (modsRoot[g][base]) return g + ':' + base;
     }
     // ③ 主干前缀（同族换代：SwordFX 1.3.28 的行 → 1.2.4 的现存条目）
+    //    F-022-15（0.22）：**必须版本对齐**。原来只按「公共前缀 ≥12 取最长」，
+    //    版本号零参与 —— 下载行 `ModSkillSlotPages Remaster 1.3.28` 会命中
+    //    缓存里 1.2.4 的条目，1.3 的行显示 1.2 的译名，装完游戏名字当场变脸（D2 违规）。
+    //    两档裁决，与 findCacheByStem 共用 versionAligned 同一判据：
+    //      第一档：版本对得上（交集非空）→ 取最长前缀；
+    //      第二档：至少有一边没有版本号（无从判断，沿用旧行为）→ 取最长前缀；
+    //    两边都有版本却零交集 → 一档二档都不进，绝不猜。
     const st = modNameTokens(base);
     if (st.length && st.join(' ').length >= 12) {
+      const bv = versionTokensOf(base).length > 0;
       let best = '';
       let bestLen = 0;
+      let free = '';
+      let freeLen = 0;
       for (const g of Object.keys(modsRoot || {})) {
         for (const k of Object.keys(modsRoot[g] || {})) {
           const n = commonTokenPrefixLen(st, modNameTokens(k));
-          if (n >= 12 && n > bestLen) { best = g + ':' + k; bestLen = n; }
+          if (n < 12) continue;
+          const rel = bv ? versionAligned(base, k) : null;
+          if (rel === false) continue;                    // 版本冲突：两档都不进
+          if (rel === true) {
+            if (n > bestLen) { best = g + ':' + k; bestLen = n; }
+          } else if (n > freeLen) {
+            free = g + ':' + k; freeLen = n;
+          }
         }
       }
       if (best) return best;
+      if (free) return free;
     }
   } catch (e) { /* 状态形状异常就安静返回空 */ }
   return '';
@@ -4905,13 +5587,16 @@ async function translateSelected(instanceIds) {
     const h = makeLiveHooks(null, pending.length, selTexts, lanes);
     // F-019-24：301 也按组贴屏（同一套 appliedIdx 补漏口径，模组行 / 下载行都走）
     const appliedIdx = new Set();
+    // F-022-16（0.22）：与 translate() 同口径 —— 事后把格式拒收从「没译成中文」里摘出来
+    const failedIdx = new Set();
+    const failWhy = new Map();
     const applyOne = (k, zh) => {
       if (k < 0 || k >= pending.length || appliedIdx.has(k)) return;
       appliedIdx.add(k);
       const item = pending[k];
       const okOne = item.dlId ? applyDownloadTranslation(item, zh) : applyTranslation(item, zh);
       if (okOne) { if (appliedDisplayed(item)) applied++; else cacheOnlyOk++; }
-      else { failed++; unsat(lastApplyFail); }
+      else { failed++; failedIdx.add(k); failWhy.set(k, lastApplyFail); unsat(lastApplyFail); }
     };
     const onGroupDone = (idxs, vals) => {
       for (let k = 0; k < idxs.length; k++) {
@@ -4946,6 +5631,21 @@ async function translateSelected(instanceIds) {
       if (!appliedIdx.has(k)) {
         try { applyOne(k, results[k]); } catch (e) { /* 单条失败不拖垮整批 */ }
       }
+    }
+    // F-022-16（0.22）：格式拒收对账（同 translate() 口径）
+    const rejSel = consumeRejects(results, selTexts);
+    if (rejSel.size) {
+      let nFmt = 0;
+      for (const k of Array.from(failedIdx)) {
+        const raw = String((pending[k] && pending[k].raw) || '');
+        if (!rejSel.has(raw) || failWhy.get(k) === 'format') continue;
+        const w = failWhy.get(k);
+        if (w && why[w] > 0) why[w]--;
+        failWhy.set(k, 'format');
+        why.format = (why.format || 0) + 1;
+        nFmt++;
+      }
+      if (nFmt > 0) log('info', 'format rejected', { n: nFmt, applied, failed, from: 'selected' });
     }
     saveJson(CACHE_PATH, cache, 'translateAll batch');
     if (failed > 0) {
@@ -5124,9 +5824,30 @@ async function syncAllDisplayNamesFromCache(state, opts) {
       // #41：候选挑选走共用函数（跳过降权候选 + 保英文名单），不再自己 for 一遍 ——
       // 以前这里「命中第一个有缓存的候选就贴」，被降权的污染名照样能上位。
       const zh = (typeof pickBaseTranslation === 'function') ? pickBaseTranslation(bases) : '';
-      if (zh && zh !== disp && dispatch('customFileName', gameId, modId, zh)) {
-        n++;
-        if (verbose) {
+      // F-022-59：先过覆盖护栏（healGuardReason，三条）。heal 没能力判断「哪个译文
+      // 更好」，以前是无条件 dispatch，真机三条把带描述信息的正确名字盖成了版本号/
+      // 另一个文件的名字。候选池按 pickBaseTranslation 同一口径算（跳降权 + 保英文）。
+      if (zh && zh !== disp) {
+        const susSet = (bases && bases.suspect) || null;
+        const cands = [];
+        for (const b of bases) {
+          if (!b) continue;
+          if (susSet && susSet.has(String(b))) continue;
+          const keptB = (typeof userKeepList === 'function')
+            && userKeepList().some((k) => normKey(k) === normKey(b));
+          if (keptB) continue;
+          const hitB = (typeof nameCacheOf === 'function') ? nameCacheOf(b) : null;
+          if (hitB) cands.push({ base: b, zh: hitB });
+        }
+        const why = (typeof healGuardReason === 'function') ? healGuardReason(disp, cands, zh) : '';
+        if (why) {
+          log('info', 'heal skip', {
+            modId: String(modId).slice(0, 40), why,
+            disp: disp.slice(0, 20), want: zh.slice(0, 20),
+          });
+        } else if (dispatch('customFileName', gameId, modId, zh)) {
+          n++;
+          if (verbose) {
           log('info', 'heal synced', { modId: String(modId).slice(0, 40), from: disp.slice(0, 24), to: zh.slice(0, 24) });
           // 回读核对：真吃了才算数。没吃进 = 状态层有东西在弹 our 写入，
           // 这条 warn 就是幽灵实锤（不再是「返回 true 但界面不变」的悬案）。
@@ -5136,6 +5857,7 @@ async function syncAllDisplayNamesFromCache(state, opts) {
             const cur = String((((tbl2[modId] || {}).attributes || {}).customFileName) || '');
             if (cur !== zh) log('warn', 'heal dispatch not taken', { modId: String(modId).slice(0, 40), want: zh.slice(0, 24), got: cur.slice(0, 24) });
           } catch (e) { /* 回读失败不算失败 */ }
+          }
         }
       }
     }
@@ -5185,7 +5907,40 @@ async function healStaleDownloadNames(state, only) {
       try { zh = await refineByWords(cur); } catch (e) { zh = ''; }
     }
     zh = String(zh == null ? '' : zh).trim();
-    if (!zh || zh === cur || !CJK.test(zh) || !modNameOk(zh)) {
+    // M2（0.22 审计，2026-12-08）：这里原来用单参 `modNameOk(zh)` 验收，语义过严。
+    //   单参判据里有一条「残留英文词里有 ≥4 字母的就不算翻好」，而本函数的产出
+    //   正是 `refineByWords(cur)` —— **逐词替换，专名必然原样留着**：
+    //     `Kaya bare legs` → `Kaya裸腿`（Kaya 是角色名，本来就该保留）
+    //     `XS Sporty Sexy Map Alpha 2` → `XS 运动性感贴图 Alpha 2`（Alpha 是版本代号）
+    //   这些是**合格值**，却被单参判 false → 立刻 bumpNameFail → 3 次后永久放弃。
+    //   真机缓存实测：127 条裸键里 6 条单参判 false，其中 4 条是这种合格值（3.1% 误杀）。
+    // 改判：这里要问的不是「是不是一条完整译文」，而是「这个值能不能贴到屏幕上」——
+    //   有中文 + 不等于原文 + 不带压缩包尾巴，三条满足即可。
+    //   ⚠ F-022-76（2026-12-08 回归核实）：本通道**不经过** applyDownloadTranslation，
+    //   下面 setDownloadShownName + cache['dlname:'] 都是直写，没有两参 modNameOk 兜底。
+    //   安全依据是生成端构造性的：refineByWords 只做 WORD_FIXES 词表整词替换 + 汉字间
+    //   空格塌陷，结构上无法凭空加「模组/版本/插件」或压缩包尾巴（负样本回归实测：
+    //   4 类坏值全拒、词表正例全放、凑数后缀攻击 0 命中、真机 127 裸键 0 漏放）。
+    //   若将来把生成端换成模型输出，这里必须补两参验收，usable 三条件不够。
+    //   为什么不能反过来放宽 modNameOk 的单参分支：实测「首字母大写当专名放行」
+    //   会把 `剑星Skin扩展包`／`简易Fishing` 这种真半翻一起放过去，那个口子更大。
+    //   F-022-80（2026-12-08 反向审计修）：usable 三条件管不住「穿透」——只要 cur 里先有
+    //   坏中文（例如 `Geralt 译名`），refineByWords 会把英文词换掉、坏中文原样穿过：
+    //   `Geralt 译名` → `杰洛特译名`（usable=true，但单参 modNameOk=false，R6 元话术）。
+    //   生成侧确实造得出干净值，可一旦上游写入过坏值，这一路就是全文件唯一无闸直写
+    //   modInfo.name / dlname: 的路径。补三条字面闸：元话术（含繁体/拆字）、
+    //   相邻重复泛称（`杰洛特版本版本`）、更多压缩包尾缀（tar.gz / 分卷 rar01 / .001）。
+    //   F-022-80c（2026-08-12 二轮审计后核实）：**不**在这里补两参 modNameOk 当主闸 ——
+    //   实测它对可见穿透形态 0 收益（`Geralt 插件管理器 → 杰洛特插件管理器` 两参也判 true），
+    //   而词表补得动的值 10/10 都能过，加了只会多一层语义负担；结构化缺口记进文档。
+    //   F-022-86/87（2026-12-08 第三轮自查同步）：这里三条字面闸必须与 modNameOk 的
+    //   R5/R6/dup 口径**逐字一致**，否则又是「同一判据两份实现」的老坑（0.16.3 吃过）。
+    const usable = !!zh && zh !== cur && CJK.test(zh)
+      && !/\.(zip|7z|rar|tar\.gz|tgz|rar[0-9]+|zip[0-9]+|7z[0-9]+|r[0-9]{2}|z[0-9]{2})$/i.test(zh)
+      && !/(?<![0-9])\.[0-9]{3}$/.test(zh)
+      && !/(?<![意音])(?:译|譯)[\s\u3000·・\-–—_、，。：:]*(?:\d+)?[\s\u3000·・\-–—_、，。：:]*[文名](?:(?:[\s\u3000·・\-–—_]*)(?:如|说明|說明|一览|一覽|统一|統一|备注|備註|備注|列表|简介|簡介|汇总|匯總|注释|註釋|註解)|(?![\u4e00-\u9fa5]))/.test(zh)
+      && !/(版本|模组|插件|补丁|扩展|工具|汉化|翻译|合集|管理器|加载器|编译器|编辑器|框架|助手)[\s\u3000]*\1/.test(zh);
+    if (!usable) {
       bumpNameFail(failKey, cfg && cfg.provider && cfg.provider.model, cur);
       continue;                                   // 补不上就不写（不留半成品）
     }
@@ -5319,6 +6074,14 @@ function makeSettingsComponent() {
       mergeRuntimeTerms();      // 用户在设置页改术语后，游戏名对照不能被 16 条覆盖掉
       // 改了接口地址/密钥/模型名 → 上一次的预检结论作废，否则 10 秒内还按旧地址拦人
       preflightCache = { at: 0, res: null };
+      // F-023-06（用户 10:17 提出的换模型场景）：模型换了但 extraBody 是照旧模型
+      // 查文档填的，对新模型可能无效甚至 400。改模型时若已填指令，提示复查一次。
+      // 只提示、不清空 —— 那是用户自己填的配置，清空等于替他改数据。
+      if (patch && patch.provider && typeof patch.provider.model === 'string'
+        && String((this.state.cfg.provider || {}).model || '') !== patch.provider.model
+        && String(patch.provider.extraBody || (next.provider || {}).extraBody || '').trim()) {
+        try { this.flash('模型已改：请检查「关思考 / 额外请求参数」是否仍适用于新模型', true); } catch (e) { /* ignore */ }
+      }
       // 启动时若关着实时翻译，DOM 层根本没被注入；这里补启，否则勾选后毫无反应
       if (patch && patch.domTranslate === true && !domStarted && typeof startDomRef === 'function') {
         try {
@@ -5632,6 +6395,27 @@ function makeSettingsComponent() {
         row('模型名（必填）',
           mkInput(p.model, (v) => this.save({ provider: Object.assign({}, p, { model: v }) }),
             '本地多个/云端几十个模型时自动选不可靠，必须指定：如 hy-mt2-7b / deepseek-chat')),
+        // F-023-01：用户自填的额外请求参数（如关思考指令），随 provider 一起存、一起透传。
+        // F-023-05：不内置任何厂商指令，说明只写「查所用模型的官方文档」。
+        // F-023-07（用户 10:29 首次反馈 + 10:38 截图复验）：照 numRow 的结构写——
+        // label 和 input 放同一个 flex 行（alignItems:center），标签才会跟上面三行一样对齐；
+        // 说明文字另起一行、margin-left:158px（=150 标签宽 + 8 gap）对齐到输入框那一列。
+        // 上一轮把 input+说明包成高容器交给 row()，row 的 alignItems:center 让标签相对整个
+        // 高容器垂直居中 → 标签掉到说明文字区，比上面三行低一截，这次改掉。
+        h('div', { key: 'extraBody', style: { marginBottom: 8 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h('label', { style: { width: 150, flexShrink: 0, textAlign: 'right' } }, '关思考指令（可选）'),
+            h('input', {
+              type: 'text', value: p.extraBody || '',
+              placeholder: '按所用模型的官方文档自填 JSON 对象；留空则不发送',
+              style: inputStyle,
+              onChange: (e) => this.save({ provider: Object.assign({}, p, { extraBody: e.target.value }) }),
+            })),
+          h('div', { style: { margin: '4px 0 0 158px', opacity: 0.8, fontSize: '12px', lineHeight: 1.6 } },
+            '关闭模型的思考模式后，翻译速度明显变快（本机已实测）。这里填一个 JSON 对象，会原样并入每次翻译请求。'
+            + '各模型的关法不同、有的模型关不掉，参数请查所用模型的官方文档，本扩展不内置任何指令。'
+            + '核心参数（模型、消息、输出预算）与改变响应形态的字段（stream、tools 等）会被忽略。'
+            + '填错导致接口报错时，清空此框即恢复。')),
         row('',
           mkCheck(!!c.collectMode, (v) => this.save({ collectMode: v }), '采集模式：把页面上遇到的英文记录到 collected.json（补全固定词表用）')),
         numRow('并发路数', 'concurrency', 1, 10,
@@ -6115,6 +6899,21 @@ function main(context) {
       gameKeep = readJson(GAME_KEEP_PATH, []);
       if (!Array.isArray(gameKeep)) gameKeep = [];
       keepNameSet = new Set(gameKeep.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim().toLowerCase()));
+      // F-022-57：「该翻」词表（通用高频 ∪ 模组领域）。只用于**判定**疑似漏翻，
+      // 不改任何译文；载入失败就当空表（判据退化为「不判定」，不会误改）。
+      {
+        const ef = readJson(EN_FREQ_PATH, null);
+        enFreqSet = new Set();
+        enDomainSet = new Set();
+        if (ef && typeof ef === 'object' && !Array.isArray(ef)) {
+          for (const w of (Array.isArray(ef.common) ? ef.common : [])) enFreqSet.add(String(w).toLowerCase());
+          for (const w of (Array.isArray(ef.domain) ? ef.domain : [])) {
+            enDomainSet.add(String(w).toLowerCase());
+            enFreqSet.add(String(w).toLowerCase());
+          }
+          if (enFreqSet.size) log('info', 'en-freq loaded', { common: enFreqSet.size - enDomainSet.size, domain: enDomainSet.size });
+        }
+      }
       // 明确保持英文的名字（gamenames-keep.json）：
       // **不要**写进 domCache 来表达「保持英文」。DOM 层启动自清洗的判据就是
       // 「值等于键 = 假翻译，删掉」，写进去会被同一进程立刻清光，机制等于没有。
@@ -6139,6 +6938,24 @@ function main(context) {
       // 标志由重建流程成功收尾时清掉：中途再退还会续，模型没开则留着等下次。
       if (cache._rebuild) cacheRebuildPending = true;
       domCache = asDict(readJson(DOM_CACHE_PATH, {}));
+      // F-022-57 观测（只记日志，不动译文、不送模型）：
+      //   启动时扫一遍 domCache，把「译文里还残留着普通英文词」的条目记下来。
+      //   为什么要观测而不是直接修：全球语料的漏翻率我手上没有样本，
+      //   凭本地 358 条定阈值实测误伤 98%（Vortex/Nexus/Steam Deck 全被当漏翻）。
+      //   → 先收真实分布，再决定阈值与修法。
+      try {
+        if (enFreqSet.size) {
+          const half = [];
+          for (const hk of Object.keys(domCache)) {
+            if (!hk || hk.charAt(0) === '_') continue;
+            const hv = domCache[hk];
+            if (typeof hv !== 'string' || !hv) continue;
+            const res = commonEnWords(hv);
+            if (res.length) half.push({ k: String(hk).slice(0, 90), res: res.slice(0, 6) });
+          }
+          if (half.length) log('info', 'dom half candidates', { n: half.length, samples: half.slice(0, 5) });
+        }
+      } catch (e) { /* 观测失败绝不影响启动 */ }
       failCache = asDict(readJson(FAIL_PATH, {}));
       nameFail = asDict(readJson(NAME_FAIL_PATH, {}));
       // 失败账的键也归一化：旧版本记的是原串，新版本查的是规范键，
@@ -6631,6 +7448,10 @@ function main(context) {
         nameGate,
         unfinishedName,
         nameTranslationOf: nameTranslationOf,
+        // F-022-31（0.22）：下载文件名贴名走下载链专用查缓存（先 dlname: 再单向借裸键）。
+        // 不给它，DOM 的文件名通道只能走 nameTranslationOf —— 而那条已经**不再**回退扫
+        // dlname: 前缀键（口径与 findCacheByStem 对齐），下载行会白丢中文贴屏。
+        dlNameCacheOf: dlNameCacheOf,
         // 0.18：把同值异义集合注入 DOM 层，isNoise 与列护栏共用同一份判据
         isMetadataValue: isMetadataValue,
         // 出厂固定词/短语（F-019-36）：从 domCache.seed.json 筛出的短词段，常驻内存。

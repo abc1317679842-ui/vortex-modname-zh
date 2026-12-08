@@ -413,15 +413,120 @@ function restorePaths(s, box) {
  *
  * 实测：跨 45 份全量 91875 行命中 196 次 / 去重 50 条；76437 条负例 0 误伤；幂等 0；33µs/条。
  */
-function repairStruct(s, orig) {
-  var FAM = { '\u300c': 'q', '\u300d': 'q', '\u300e': 'q', '\u300f': 'q', '"': 'q', '\u300a': 'b', '\u300b': 'b', '\uff08': 'p', '\uff09': 'p', '\u3010': 'k', '\u3011': 'k', '[': 's', ']': 's' };
-  var ISOPEN = { '\u300c': 1, '\u300e': 1, '\u300a': 1, '\uff08': 1, '\u3010': 1, '[': 1 };
-  var ISMASK = { '"': 1, '\u300e': 1, '\u300f': 1 };
+/** 术语遮罩往返之后，两个相邻英文词被黏成一个（F-022-62，2026-12-08 真机）。
+ *
+ *  真机形态只有一种但稳定复现：原文 `UE4SS Lua` → 译文 `UE4SSLua`。
+ *  `UE4SS` 在 `gamenames-keep.json` 里，走术语遮罩 → 模型在 `『UE4SS』` 与紧跟的
+ *  英文词之间把空格吃掉 → 还原后两词黏连（真机 3 条，全部同形）。
+ *
+ *  判据只看**原文**：译文里不在原文的拉丁 token，如果能切成前后两段、且两段都
+ *  **是原文里的 token**，就判定为黏连，按原文补一个空格。
+ *  为什么必须两段都在原文里：`GwentCardSwap` 这种原文本来就连写的词，整串本身
+ *  就在原文 token 集合里 → 不进这条分支；原文连写、译文被拆开的情况也不会被
+ *  这条合并（这条只补空格，不拆不并）。
+ *  实测（2026-12-08，189 条真机 domCache）：命中 3 条，全部是 `UE4SSLua`，
+ *  其余 186 条零改动。
+ */
+function unGlueLatin(s, src) {
+  const out = String(s == null ? '' : s);
+  const orig = String(src == null ? '' : src);
+  if (!out || !orig) return out;
+  if (!/[A-Za-z]/.test(orig)) return out;
+  // 字符类里**不能直接写引号**：源码里出现 `'` 会让测试沙箱的 extractFn 误判成
+  // 字符串起点（它不识别正则字面量），花括号配平当场错位。用 fromCharCode 拼。
+  const APOS = String.fromCharCode(39, 8217);              // ' 与 ’
+  const TOK = '[A-Za-z][A-Za-z0-9' + APOS + '._-]*';
+  const srcTok = new Set();
+  let m;
+  const re1 = new RegExp(TOK, 'g');
+  while ((m = re1.exec(orig))) srcTok.add(m[0]);
+  if (!srcTok.size) return out;
+  return out.replace(new RegExp(TOK, 'g'), (hit) => {
+    if (srcTok.has(hit)) return hit;
+    // 长前缀优先：`UE4SSLua` 必须切成 `UE4SS` + `Lua`，不能切成 `UE4S` + `SLua`
+    for (let i = hit.length - 1; i >= 1; i--) {
+      const a = hit.slice(0, i);
+      const b = hit.slice(i);
+      if (srcTok.has(a) && srcTok.has(b)) return a + ' ' + b;
+    }
+    return hit;
+  });
+}
+
+/** 汉字与拉丁词之间的边界空格（F-022-66，0.22）。
+ *
+ *  真机实证（128 条 domCache 对照）：术语遮罩先把 `Stellar Blade` 换成 `『剑星』`
+ *  再送翻，模型看到的输入本身就是「半中半英」——`『剑星』Online 的装备衣柜`。
+ *  它对「已经是中文的部分」没什么可译，对剩下的 `Online` 又当专名照搬，回填后
+ *  就成了 `剑星Online 的装备衣柜`。同类实测还有 `浏览GameBanana`、`剑星的UE4SS`、
+ *  `轻度NSFW`、`EVE标志性`、`在UE4SS处于激活状态时`。
+ *
+ *  这不是「翻错」，是**两个词之间少了一个空格**，所以不送模型重翻（重翻还会回来），
+ *  在出口补。判据卡得很死：**该拉丁词必须在原文里独立出现过**（品牌/工具名/版本号），
+ *  因此中文固有词上不会乱插；纯数字串（`1.8.9` 里的 `1`）不以字母开头，天然不命中。
+ *
+ *  数据：真机 128 条对照，汉字→拉丁 9 条、拉丁→汉字 3 条，逐条核过全部是排版改善，
+ *  反例 0（探针 D:\测试临时文件夹\measure-022-5.cjs）。 */
+function spaceCjkLatin(zh, src) {
+  const out = String(zh == null ? '' : zh);
+  const orig = String(src == null ? '' : src);
+  if (!out || !orig) return out;
+  if (!/[A-Za-z]/.test(orig)) return out;
+  // 与 unGlueLatin 同一个坑：字符类里不能直接写引号（源码里出现 `'` 会让测试沙箱
+  // 的 extractFn 误判成字符串起点，花括号配平当场错位）。用 fromCharCode 拼。
+  const APOS = String.fromCharCode(39, 8217);
+  const TOK = '[A-Za-z][A-Za-z0-9' + APOS + '._-]*';
+  const toks = new Set();
+  let m;
+  const reTok = new RegExp(TOK, 'g');
+  while ((m = reTok.exec(orig))) toks.add(m[0]);
+  if (!toks.size) return out;
+  // F-022-66b（2026-12-08 真机）：模型会把相邻的拉丁词**合并**（AMD FidelityFX → AMDFidelityFX、
+  //   ReShade 6.8.0 → ReShade6.8.0、Reshade RenoDX → ReShadeRenoDX），原文 token 集合里只有拆开的词，
+  //   全等匹配必然失配 → 不补空格 → 汉字直接黏上拉丁词。补一条「原文去掉空白后包含该 token」。
+  //   尾部是连字符/下划线的 token（SBF- / DX_）属于前缀连接，插空格反而是破坏 —— 实测
+  //   `SBF-Bailong's Starblade Forge` → `SBF-白龙…` 会被误插成 `SBF- 白龙…`，故先排除。
+  //   点**不**排除：`G.E.C.K.` / `U.S.` 这类点结尾的是缩写专名，紧贴汉字时正该补空格
+  //   （681 条外部语料实测：排除点会漏修 1 条，且没有反例）。
+  const flat = orig.replace(/\s+/g, '').toLowerCase();
+  const TAIL_JOIN = /[-_]$/;
+  const known = (tok) =>
+    !TAIL_JOIN.test(tok) && (toks.has(tok) || flat.indexOf(String(tok).toLowerCase()) >= 0);
+  const CJK = '[\u4e00-\u9fa5\u3400-\u4dbf]';
+  // 两遍：先「汉字→拉丁」，再「拉丁→汉字」。上一遍插进去的空格天然隔断下一遍的邻接，
+  // 所以不会在同一条边上来回加、也不会漏掉另一侧。
+  const a = out.replace(new RegExp('(' + CJK + ')(' + TOK + ')', 'g'),
+    (hit, cjk, tok) => (known(tok) ? cjk + ' ' + tok : hit));
+  return a.replace(new RegExp('(' + TOK + ')(' + CJK + ')', 'g'),
+    (hit, tok, cjk) => (known(tok) ? tok + ' ' + cjk : hit));
+}
+
+function repairStruct(s, orig) {  // F-022-35（0.22）：FAM/ISOPEN/ISMASK 原来只认直角引号 `「」『』` 与半角 `"`，
+  // **不认弯引号 `“”`（U+201C/U+201D）**，而同一文件的 BRACKET_PAIRS(L1316) 与
+  // WRAP_L/R(L1326-27) 都认 —— 内部口径不一致。后果：模型吐 `[“ArchiveXL”服装模组]`
+  // 这类带弯引号的壳时，repairStruct 只把 `[` `]` 配对掉，弯引号原样留着；
+  // 紧接着 finishOne 的 mShell 剥掉开头 `[“`（`["“”']*` 一并吃），中间捕获把
+  // 剩下的 `”` 连内容一起吞进去 → 界面出现 `ArchiveXL”服装模组`（孤立右弯引号）。
+  // 补法：与半角 `"` 完全对齐 —— 进 FAM/ISOPEN/ISMASK，不进 CNOPEN。
+  // 保留条件也沿用 F-021-09 的思路：原文本来就含弯引号 → 这对是合法标点，不抹。
+  var FAM = { '\u300c': 'q', '\u300d': 'q', '\u300e': 'q', '\u300f': 'q', '"': 'q',
+              '\u201c': 'q', '\u201d': 'q',
+              '\u300a': 'b', '\u300b': 'b', '\uff08': 'p', '\uff09': 'p', '\u3010': 'k', '\u3011': 'k', '[': 's', ']': 's' };
+  var ISOPEN = { '\u300c': 1, '\u300e': 1, '\u300a': 1, '\uff08': 1, '\u3010': 1, '[': 1, '\u201c': 1 };
+  var ISMASK = { '"': 1, '\u300e': 1, '\u300f': 1, '\u201c': 1, '\u201d': 1 };
   // F-021-09（0.21）：原文本来就用半角双引号包内容时（`Mod showing "OK" button`），
   // 译文里成对的 `"` 是**合法标点**，不是遮蔽残留。旧版见 `"` 就 blank，把
   // `显示"确定"按钮的模组` 剥成 `显示确定按钮的模组`（审计 C 消融第 2 个变坏例 3/3）。
   // 『』（\u300e/\u300f）是 applyTerms 的遮罩专用壳，任何情况都必须清 —— 只给 `"` 开后门。
   var srcHasQuote = String(orig == null ? '' : orig).indexOf('"') !== -1;
+  // F-022-35（0.22）：弯引号同样要有「原文自带就保留」的后门，否则
+  // `Mod showing “OK” button` 这类合法弯引号会被一起抹掉。
+  var srcHasCurl = /[\u201c\u201d]/.test(String(orig == null ? '' : orig));
+  // F-022-47（0.22 审计）：**「原文带引号」是整件事的判据，不分半角/弯角。**
+  // 译文里 `"Quoted"` 变成 `“引用”` 是中文排印的常规做法，模型这么写是对的；
+  // 只认 `srcHasCurl` 会把这类合法引号当遮蔽壳抹掉（真机语料实测 935 条：
+  // `“复制”安装只能用于…` → `复制 安装只能用于…`、`“{{modName}}”无法使用…` → `{{modName}} 无法使用…`）。
+  var srcAnyQuote = srcHasQuote || srcHasCurl;
   var CNOPEN = { '\u300c': 1, '\u300e': 1, '\u300a': 1, '\uff08': 1, '\u3010': 1 };
   var CLOSE = { q: '\u300d', b: '\u300b', p: '\uff09', k: '\u3011', s: ']' };
 
@@ -445,7 +550,15 @@ function repairStruct(s, orig) {
       else orphan.push(i);
     }
   }
-  function blank(ix) { if (out[ix] !== ' ') out[ix] = ' '; }
+  function blank(ix) {
+    if (out[ix] === ' ') return;
+    // F-022-47（0.22 审计）：遮蔽位两侧都是汉字时**删字符**而不是留空格。
+    // 留空格会在中文句子中间留缝：`显示“确定”按钮` 抹完变 `显示 确定 按钮`。
+    // 用局部正则而不用模块级 CJK：测试沙箱按函数名整段切源码，引用闭包常量会 ReferenceError。
+    var isHan = /[\u4e00-\u9fff]/;
+    var lc = ix > 0 ? out[ix - 1] : '', rc = ix + 1 < out.length ? out[ix + 1] : '';
+    out[ix] = (isHan.test(lc) && isHan.test(rc)) ? '' : ' ';
+  }
   for (var oi = 0; oi < orphan.length; oi++) {
     var oix = orphan[oi], at3 = -1;
     for (var k3 = stack.length - 1; k3 >= 0; k3--) if (CNOPEN[stack[k3].ch] && stack[k3].idx < oix) { at3 = k3; break; }
@@ -459,10 +572,23 @@ function repairStruct(s, orig) {
     // 是死分支（审计 0.16.5 实测报告 §4 指出，已核）。跨族归一发生在上面 orphan 分支。
     if (ISMASK[L.ch] || ISMASK[R.ch]) {
       // 原文自带双引号 → 这对引号是正常标点，保留（F-021-09）
-      if (!srcHasQuote || (L.ch !== '"' && R.ch !== '"')) { blank(L.idx); blank(R.idx); }
+      // F-022-35：弯引号同理，看原文是否本来就含弯引号；`『』` 仍无条件清理（遮罩专用壳）。
+      // F-022-47（0.22 审计）：祖先判据改成 `srcAnyQuote` —— 原文用半角引号时模型产出中文
+      // 弯引号是**正确排印**，不是遮蔽壳。只认弯引号会让合法引号被抹（见上方 srcAnyQuote 注释）。
+      var isCurlPair = /[\u201c\u201d]/.test(L.ch + R.ch);
+      var keepPair = isCurlPair ? srcAnyQuote : (srcHasQuote && (L.ch === '"' || R.ch === '"'));
+      if (!keepPair) { blank(L.idx); blank(R.idx); }
     }
   }
-  for (var si = 0; si < stack.length; si++) { if (stack[si].ch !== '(') blank(stack[si].idx); }
+  for (var si = 0; si < stack.length; si++) {
+    var sc = stack[si].ch;
+    if (sc === '(') continue;
+    // F-022-47（0.22 审计）：**落单的引号**同样看原文 —— 原文自带引号时它是合法标点。
+    // 实测：`…characters: / \ : * ? " < > |`（禁用字符清单里就有一个半角引号）在 html 链
+    // 跑上 repairStruct 后，这个引号被当残壳抹掉，清单里少了 `"` 这一项。
+    if ((sc === '"' && srcHasQuote) || (/[\u201c\u201d]/.test(sc) && srcAnyQuote)) continue;
+    blank(stack[si].idx);
+  }
 
   var t = out.join('');
   // 括号被吃掉 → 术语贴到英文词尾。后半段必须来自原文括号内容，否则 inZOI 这类品牌驼峰会拆错
@@ -496,14 +622,16 @@ function buildSystemPrompt(terms, mode) {
   const glossary = VORTEX_GLOSSARY.join('；');
   if (mode === 'ui') {
     return [
-      '你是软件界面本地化译者，把英文界面文案翻译成简体中文。',
+      // F-022-53（2026-12-08）：原文不再限定英文 —— 韩文/日文/俄文/泰文等模组简介
+      // 现在也会送到这里。提示词里写「英文」会诱导模型对非英文原文原样返回。
+      '你是软件界面本地化译者，把界面文案翻译成简体中文（原文可能是英文、韩文、日文、俄文等，一律译成中文）。',
       '规则：',
       '1. 完整翻译整句，不许缩略、不许省略、不许把两句合并，译文长度要和原文相当。',
       '2. 保留所有占位符与变量原样：{{name}}、%s、${1}、<br/> 等。',
       '3. 『书名号』标记的是固定术语，原样输出对应中文，不要改写。',
       '4. 只输出简体中文（中国大陆用词），严禁繁体字。',
       '5. 只输出一个 JSON 数组，元素为字符串，顺序与输入完全一致，不要解释、不要代码块标记。哪怕只有一条输入，也必须输出形如 ["译文"] 的 JSON 数组，绝对禁止直接输出纯文本。',
-      '6. 成人向（NSFW）内容的文案也照常翻译，这只是游戏软件界面，不要拒翻、不要原样返回英文。',
+      '6. 成人向（NSFW）内容的文案也照常翻译，这只是游戏软件界面，不要拒翻、不要原样返回原文。',
       '7. 游戏名、软件名、模组名的缩写必须按下面的对照译成完整中文名；对照表里没有的缩写，保留原文，绝对不要猜成另一个作品。',
       '8. 这是 Vortex 模组管理器：' + glossary + '。',
       '内置对照：\n' + builtinHint,
@@ -512,14 +640,15 @@ function buildSystemPrompt(terms, mode) {
   }
   return [
     '你是单机游戏 MOD 的中文名翻译助手。',
-    '任务：把用户给出的每一条英文 MOD 名称翻译成简体中文，让玩家一眼看懂这个 MOD 是干什么的。',
+    // F-022-53：N 网上有韩文/日文/俄文模组名，提示词不该假定原文一定是英文。
+    '任务：把用户给出的每一条 MOD 名称（英文、韩文、日文、俄文等均可）翻译成简体中文，让玩家一眼看懂这个 MOD 是干什么的。',
     '规则：',
     '1. 名称里『书名号』标记的是专业术语，输出时原样保留成对应中文，不要改写它。',
     '2. 版本号和数字原样保留（如 v1.4.9、4K、16x9）；『书名号』里的术语按对照输出，其余缩写见第 8 条。',
     '3. 只输出一个 JSON 数组，元素为字符串，顺序与输入完全一致，不要解释、不要代码块标记。哪怕只有一条输入，也必须输出形如 ["译文"] 的 JSON 数组，绝对禁止直接输出纯文本。',
     '4. 每条结果控制在 20 个汉字以内，宁短勿长。',
     '5. 只输出简体中文（中国大陆用词），严禁繁体字。',
-    '6. 全部大写的名称（如 DELUXE PACK NEXT-GEN）也必须翻译成中文，绝对禁止原样返回英文。',
+    '6. 全部大写的名称（如 DELUXE PACK NEXT-GEN）也必须翻译成中文，绝对禁止原样返回原文。',
     '7. 成人向（NSFW）模组的名称也照常翻译，这只是游戏模组名，不要拒翻。',
     '8. 游戏名缩写必须按下面的对照译成正式中文名；对照表里没有的缩写，保留原文，绝对不要猜成别的游戏。',
     '内置对照：\n' + builtinHint,
@@ -543,15 +672,16 @@ function buildHtmlPrompt(terms) {
   const builtinHint = BUILTIN_TERMS.map((t) => `${t.en} => ${t.zh}`).join('\n');
   const glossary = VORTEX_GLOSSARY.join('；');
   return [
-    '你是软件界面本地化译者。输入是一个 JSON 数组，每个元素是一段英文 HTML 片段（可能含伪标签）。',
+    // F-022-53（2026-12-08）：段落模式的原文可能是韩文/日文/俄文 —— 提示词不再假定英文。
+    '你是软件界面本地化译者。输入是一个 JSON 数组，每个元素是一段 HTML 片段（可能含伪标签）。',
     '规则：',
     '1. 伪标签 <i1>、</i1>、<i2>、</i2> 必须原样保留：位置不变、配对数不变、编号不变，绝对不许翻译或删除。',
     '2. 占位符 {{1}}、{{2}}、{{P1}} 必须原样保留在译文中，位置尽量不变；一个都不许丢、不许改号、不许翻译。',
-    '3. 只翻译伪标签之间和占位符之外的英文文字。',
+    '3. 只翻译伪标签之间和占位符之外的文字；原文可能是英文、韩文、日文、俄文等，一律译成简体中文，禁止因为「不是英文」而原样返回。',
     '4. 完整翻译整句，不许缩略、不许省略、不许合并两条，译文长度和原文相当。',
     '5. 只输出简体中文（中国大陆用词），严禁繁体字。',
     '6. 只输出一个 JSON 数组，元素为字符串，顺序与输入完全一致；不要解释、不要代码块标记。',
-    '7. 成人向（NSFW）内容照常翻译，这只是游戏软件界面，不要拒翻、不要原样返回英文。',
+    '7. 成人向（NSFW）内容照常翻译，这只是游戏软件界面，不要拒翻、不要原样返回原文。',
     '8. 数字、版本号、文件名、URL、代码保持原样。',
     '9. 文件路径必须整段原样复制：凡是带反斜杠 \\ 或斜杠 / 的串（如 The Witcher 3\\mods\\xxx\\、Content/Paks/LogicMods），里面的游戏名也不许翻、反斜杠不许换成斜杠、不许增删斜杠，一个字都不许改。',
     '10. 游戏名、软件名、模组名的缩写必须按下面的对照译成完整中文名；对照表里没有的缩写，保留原文，绝对不要猜成另一个作品。',
@@ -620,6 +750,56 @@ function extractJsonArray(s) {
     }
   }
   return null;
+}
+
+/** 非拉丁文可译文字区块（西里尔／希腊／假名／谚文／希伯来／阿拉伯）。
+ *
+ *  F-022-14（0.22）：这是**可译性判据的单点定义**。`llmTranslate` 的 `hasWord` 与
+ *  index.js 的 `nothingToTranslate` 都从这里取 —— 以前 index 侧用 `residueWords` 只按
+ *  `[A-Za-z0-9]` 切词，`Ведьмак 3 — Кровь и Вино`（西里尔）/`고해상도 텍스처 팩`（谚文）
+ *  算 0 个残留词 → 判「无需翻译」跳过，而 DOM/UI 链认这些文字区块会翻
+ *  → 同一模组一处中文一处英文。
+ *
+ *  汉字刻意不列：中文条目本来就不需要送模型，繁体那条由 `toSimplified` 收尾。
+ *  ⚠ 字符类里不许出现裸引号字符（测试沙箱 extractFn 是简易词法状态机）。
+ */
+const NON_LATIN_WORD_RE = /[\u0400-\u04ff\u0370-\u03ff\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af\u0590-\u05ff\u0600-\u06ff]/;
+
+/** 这个串里有没有「非拉丁但可译」的文字（西里尔/谚文/假名…）。 */
+function hasNonLatinWord(t) {
+  return NON_LATIN_WORD_RE.test(String(t == null ? '' : t));
+}
+
+/** 元话术／拒答话术判据（F-022-45，0.22）。
+ *
+ *  原来这套判据内联在「单条兜底」分支里（`looksMeta`），批量数组路径一条都不过 ——
+ *  模型整批吐 `["作为 AI 语言模型，我不能翻译这段文字。", …]` 时，这些字符串被当成
+ *  译文直接 `finishOne` 写进缓存（实测 `rejectedA:false`、`leakedB:true`、`rejectsB:[]`，
+ *  界面出现整句 AI 拒答，且不计拒收、不触发重试）。
+ *
+ *  设计取舍：
+ *   · 判据只留「真实语料零误伤」的几条。6420 条出厂译文（pack 6185 + domCache 235）
+ *     实测三条长度/JSON 判据合计误伤 0；『抱歉』『请注意』这类会出现在正常译文里
+ *     （20/65 条命中），一律不进判据。
+ *   · 拒答话术单独一组，要求「AI 自指 + 拒绝动词」同现，避免误伤
+ *     `作为一个 AI 爱好者的模组` 这类正文。
+ *   · `raw === src` 不算元话术：源文本身就是中文（含「JSON 数组」这种字面）时那是回声，
+ *     该走「无需翻译」原样返回，不该被打回。
+ */
+function looksMetaText(raw, src) {
+  const r = String(raw == null ? '' : raw);
+  const s = String(src == null ? '' : src);
+  if (r === s) return false;
+  // ① 说明文字专属措辞
+  if (/不是\s*JSON|JSON\s*数组|返回的?(?:是)?\s*JSON/i.test(r)) return true;
+  // ② 拒答话术：AI 自指 + 拒绝动词必须同现
+  if (/(?:作为|身为)\s*(?:一个|一名)?\s*(?:AI|人工智能|语言模型|智能助手|大模型)[^。！？\n]{0,24}(?:无法|不能|不可以|不便|不会|拒绝|没法)/i.test(r)) return true;
+  if (/(?:我|本模型|模型)\s*(?:无法|不能|不可以|没法)\s*(?:翻译|完成|处理|回答|协助|提供)/.test(r)) return true;
+  if (/^\s*(?:抱歉|对不起|很抱歉)[，,、]?\s*(?:我|作为|由于)/.test(r) && /(?:无法|不能|不可以|没法)/.test(r)) return true;
+  // ③ 长度失控（短标签回几百字 / 6 倍 + 200）
+  if (s.length < 40 && r.length > 300) return true;
+  if (s.length < 120 && r.length > s.length * 6 + 200) return true;
+  return false;
 }
 
 /** 输出被 max_tokens 截断时的抢救：JSON 数组后半段缺失，但前面的元素是完整的。
@@ -998,6 +1178,47 @@ function emptyProbeOf(parsed, outTokens, body) {
   });
 }
 
+/** F-023-01~03：用户自填的「额外请求参数」解析成要合并进 POST body 的字段对象。
+ *  输入是 provider.extraBody（一段 JSON 对象字符串），只放行顶层字段：
+ *  - 空串 / 非对象 / JSON 坏掉 → 返回 null，按「没有额外字段」处理，绝不抛（F-023-02）。
+ *  - 核心字段（model/messages/temperature/max_tokens）一律剔除（F-023-03）：
+ *    这些是翻译管线自己算的，用户覆盖会直接毁掉整批请求（例如把 messages 换成一句话）。
+ *  - 放回的是一个浅拷贝，调用方再 Object.assign 到 payload；顺序上核心字段后置，双保险。
+ *  自包含（不引模块级常量、正则不用 n 量词）：沙箱按函数名抽源码可直接 new Function。 */
+function extraBodyFields(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return null;
+  let j;
+  try { j = JSON.parse(s); } catch (e) { return null; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+  // F-023-02b（反向审计 P1-2）：stream/tools/n/response_format 会改变响应形态 ——
+  // stream=true 让服务端回 SSE，readChatCompletion 的 JSON.parse 直接抛；
+  // tools 触发工具调用分支、n 让 choices 变成多条。这些一律不许用户覆盖。
+  const banned = ['model', 'messages', 'temperature', 'max_tokens', 'stream', 'tools', 'tool_choice', 'n', 'response_format'];
+  const out = {};
+  for (const k of Object.keys(j)) {
+    if (banned.indexOf(k) !== -1) continue;
+    out[k] = j[k];
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** F-023-04：判断一条 400 错误体是不是「自定义字段不被接受」而非上下文超限。
+ *  提供 extraBody 时，服务端可能因为不认 thinking 等字段直接 400；这类 400 的报错体
+ *  若含 context 字样会误导 learnCtxFrom400 学出一个假窗口，把好端端的窗口砍半。
+ *  这里只认「字段/参数名被拒」的措辞，且不含 context 字样才判 true，宁可漏判不误判。 */
+function isExtraBodyReject(body) {
+  const t = String(body == null ? '' : body).toLowerCase();
+  // 先认「明确是窗口超限」的措辞并直接排除：这类带 exceeded/maximum/requested 等词，
+  // 必须交给 learnCtxFrom400。原实现反过来先排 context/token/length，导致
+  // 「unsupported parameter: context_length (8192)」被当成窗口报错学出假窗口（反向审计 P1-3）。
+  if (/exceed|maximum context|context window|requested|too long|n_ctx/i.test(t)) return false;
+  // 字段/参数被拒的强特征：英文措辞 + 中文服务端措辞都认（反向审计 P2-4）。
+  const reject = /unknown|unrecogniz|unsupport|not support|not allow|additional propert|extra_body|unexpected|invalid|参数|字段|不允许|不支持|不合法/.test(t);
+  const field = /field|param|key|argument|option|propert|参数|字段/.test(t);
+  return reject && field;
+}
+
 async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   const base = String((cfg.provider && cfg.provider.baseUrl) || '').replace(/\/+$/, '');
   const key = (cfg.provider && cfg.provider.apiKey) || '';
@@ -1053,7 +1274,14 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     // 少了它们，Vortex / Nexus Mods 这类词就会被翻成中文，比少几个游戏名严重得多（P2-e）。
     if (!t.brand && ++plainTermN >= 40) break;      // 一批里不会同时出现几十款游戏
   }
-  const terms = userTerms.concat(gameTerms);
+  // F-022-32（0.22）：品牌词（brand:true，来自 gamenames-keep 的 en=>en 保原文项）必须排在
+  // **用户术语之前**。`applyTerms` 是「先命中先赢」的遮罩，用户自填一条 en 与品牌相同的
+  // 术语（`Vortex => 漩涡`；cfg.terms 默认空、只有手填才触发）就会盖掉
+  // `Vortex => Vortex`，于是所有含 Vortex 的模组名/UI 文案一起变「漩涡」。
+  // 顺序：品牌 > 用户术语 > 其余游戏名。用户术语仍然可以覆盖普通游戏名（那是他自己的偏好）。
+  const brandTerms = [], otherGameTerms = [];
+  for (const t of gameTerms) { if (t && t.brand) brandTerms.push(t); else otherGameTerms.push(t); }
+  const terms = brandTerms.concat(userTerms, otherGameTerms);
   const mode = modeOverride || (isUiBatch(texts) ? 'ui' : 'mod');
   // 全大写归一化只用于模组名（小模型对 ALL CAPS 易拒翻）。
   // html / ui 层不能做：页面上真有 CWSO、UE4SS 这种全大写专名，归一化后会变成 Cwso / Ue4ss，
@@ -1109,7 +1337,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       .replace(/\{\{[^{}]+\}\}/g, ' ')
       .replace(/<\/?i\d+>/g, ' ');
     if (/[A-Za-z]{2,}/.test(v)) return true;
-    if (/[\u0400-\u04ff\u0370-\u03ff\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af\u0590-\u05ff\u0600-\u06ff]/.test(v)) return true;
+    // F-022-14（0.22）：字符区块改从模块级单点取（index 的 nothingToTranslate 用同一份）
+    if (NON_LATIN_WORD_RE.test(v)) return true;
     // 含繁体字也要送模型：`巫師 3：狂獵 介面強化` 一个 ASCII 字母都没有，但单字表只能把
     // 「師→师、獵→猎」逐字换掉，「介面→界面」这种**词级**差异它管不了，最后得到简繁混杂的
     // `巫师 3：狂猎 介面强化`（审计 P1-1 实测）。送模型才是 0.20 的正确行为。
@@ -1207,6 +1436,10 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   // 厂商专属的「关思考」字段（各家拼法不同、实测 28% 路由不认，见版本文档 §5.1）。
   const outTokens = outBudgetOf(want, room);
 
+  // F-023-01~03：用户自填的额外请求体字段（如关思考指令）。解析失败按空处理，
+  // 核心字段在 Object.assign 里后置，用户覆盖不了。空配置时行为与 0.22 逐字节一致。
+  const eb = extraBodyFields(cfg.provider && cfg.provider.extraBody);
+
   const url = base + '/chat/completions';
   const headers = Object.assign({ 'Content-Type': 'application/json' },
     key ? { Authorization: 'Bearer ' + key } : {});
@@ -1214,7 +1447,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   // 一次 POST（含原有 429/502/503/504 退避，最多两次）。抽成闭包是为了让
   // 「空正文 + finish_reason=length → 加倍预算重发一次」复用同一套退避逻辑。
   const postChat = async (tokens) => {
-    const payload = JSON.stringify({
+    const payload = JSON.stringify(Object.assign({}, eb || {}, {
       model: model,
       messages: [
         { role: 'system', content: sysPrompt },
@@ -1222,7 +1455,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       ],
       temperature: 0.2,
       max_tokens: tokens,
-    });
+    }));
     let rr = await httpRequest(url, 'POST', headers, payload, 180000);
     for (let attempt = 0; attempt < 2 &&
       (rr.status === 429 || rr.status === 502 || rr.status === 503 || rr.status === 504); attempt++) {
@@ -1249,10 +1482,17 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     // 下一个批次/重试立刻按学到的值估，不用反复撞同一堵墙。学不到就原样抛出。
     // minCtx 传「系统提示词 + 最小条目都放得下」的下限：减半低于它就连单条都发不出。
     if (r.status === 400) {
-      const learned = learnCtxFrom400(base, model, r.body, Math.ceil(sysPrompt.length / 1.2) + 640);
-      if (learned > 0) throw new Error('HTTP 400 ' + r.body.slice(0, 160) + ' [上下文窗口=' + learned + '，下批按此估算]');
+      // F-023-04：配了自定义字段时，若报错体是「字段/参数不被接受」，不走窗口学习 ——
+      // 那类 400 与模型窗口无关，让 learnCtxFrom400 学到会把好窗口砍半。
+      // 没配 eb 时这条判据恒不触发，0.22 行为不变。
+      if (!(eb && isExtraBodyReject(r.body))) {
+        const learned = learnCtxFrom400(base, model, r.body, Math.ceil(sysPrompt.length / 1.2) + 640);
+        if (learned > 0) throw new Error('HTTP 400 ' + r.body.slice(0, 160) + ' [上下文窗口=' + learned + '，下批按此估算]');
+      }
     }
-    throw new Error('HTTP ' + r.status + ' ' + r.body.slice(0, 200));
+    // F-023-04b：配了额外请求参数时，400 报错直接给排查指引（反向审计 P2-4）
+    throw new Error('HTTP ' + r.status + ' ' + r.body.slice(0, 200)
+      + (eb ? ' [若刚填过「关思考 / 额外请求参数」，先清空该框重试]' : ''));
   }
 
   const got = readChatCompletion(JSON.parse(r.body));
@@ -1298,6 +1538,20 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       // 全量剥会把正常文本改坏；模型自造的壳由下面的括号清理和标题壳剥离处理。
       if (mode === 'mod') s = s.replace(/『\s*([\s\S]*?)\s*』/g, '$1');
     }
+    // F-022-66：汉字与拉丁词的边界空格，必须紧跟 unmask 之后（黏连就是回填那一刻产生的）。
+    // 三入口都跑：ui/html 的正文里 `浏览GameBanana` 同类一样存在；判据只看「该拉丁词在
+    // 原文里独立出现过」，拿不到原文 token 时函数自己早退，不会改标点/纯中文。
+    s = spaceCjkLatin(s, src);
+    // F-022-65（2026-12-08 真机）：原文是残句时，模型「没东西可填」就把省略号写进译文。
+    // 两条实证（128 条 domCache 里命中且仅这些 2 条，误伤 0）：
+    //   原文 `is a UE4SS Lua mod for`     → `一个用于…的 UE4SS Lua 模组`
+    //   原文 `Copy a content of the archive into ~mods located in`
+    //                                    → `将压缩包的内容复制到位于...的 ~mods 中`
+    // 两种都读完不知道缺了什么，比英文原文更难用；而且残句本来就翻不出完整语义。
+    // 判据只认「译文有省略号、原文没有」——原文自带 `...`/`…`（说明真的在省略）照常放行。
+    // 拒收走上层「暂态失败」，不是「不可译」，不会把这条记进 nameFail 封杀。
+    const ELL = /(…|\.\.\.)/;
+    if (ELL.test(s) && !ELL.test(String(src == null ? '' : src))) return markReject(src);
     // 模型有时会把带『』标记的术语改写成「」等括号，统一清理掉包裹符号。
     // 容错要带上引号族：模型常把『术语』写成 '术语' / “术语”，以前只认中文括号，
     // 于是遮罩壳留在译文里（实测「SF6 迈克'三色'添加模组」）。
@@ -1347,8 +1601,17 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       s = s.replace(new RegExp(WRAP_L + escapeRegExp(t.zh) + WRAP_R, 'g'), t.zh);
     }
     // 结构修复（C5+C7 v6）：成对的三道还原都跑完之后，剩下的孤立/错配符号交给它。
-    // 只给 mod 模式：ui/html 的正文可能有合法的『』引用与英文引号，全量剥会改坏正常文本。
-    if (mode === 'mod') s = repairStruct(s, src);
+    // F-022-44（0.22）：原来只在 mode==='mod' 跑，html/ui 链遇到模型自造壳
+    // （`[“ArchiveXL”服装模组]` 这类）只剥一半，界面留下孤儿 `”`/`」` 与尾 `]`
+    // —— S8 矩阵 F07 的 html/ui 各 12 格坏值。三个入口统一跑。
+    // 旧注释「ui/html 正文可能有合法的『』引用与英文引号」这个顾虑不再靠入口白名单兜：
+    // 函数内已有 srcHasQuote（F-021-09）/ srcHasCurl（F-022-35）两个「原文自带就保留」后门，
+    // 且 `『』` 是 applyTerms 遮罩专用壳、任何入口都该清。
+    s = repairStruct(s, src);
+    // 术语遮罩把相邻英文词黏在一起（`UE4SS Lua` → `UE4SSLua`）：结构修复之后、
+    // 收尾清理之前按**原文词序**补回空格。三个入口都跑（判据只看原文 token 集合，
+    // 原文本来连写的整词不会被拆，见 unGlueLatin 注释）。
+    s = unGlueLatin(s, src);
     // 错作品防火墙：模型对不认识的缩写会硬猜，而「巫师3」是它脑子里最响的中文游戏名
     // （实测 Legendary Edition 3 → 巫师3、Offline Covenants DS2 → 巫师3、DW DLC1 → 巫师3、
     //   Thedas IO → 《巫师3》泰达斯IO）。原文根本没提巫师系列时，译文里的「巫师3」一定是幻觉。
@@ -1379,9 +1642,18 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       // （审计两轮 e2e：RAW 含 `\n\n`、POST 全无，2/2 稳定）。
       // 用 `[^\S\n\r]`（= 空白但非换行）而不是 `[ \t]`：模型吐的空格常是 NBSP / 全角空格，
       // `[ \t]` 匹配不到，`[b]   [/b]` 这种多余宽度就压不下去（真实语料 B-014 回归撞到）。
-      s = s.replace(/(?:[^\S\n\r]|[,，、]){2,}/g, ' ')
-        .replace(/^[ \t\-–—,，:：、]+|[ \t\-–—,，:：、]+$/g, '')
-        .trim();
+      s = s.replace(/(?:[^\S\n\r]|[,，、]){2,}/g, ' ').trim();
+      // F-022-22（0.22）：首尾标点原来**无条件**剥 `- – — , ， : ： 、`，把合法的尾随连字符／
+      // 冒号当垃圾吞了 —— `Sword FX - ` → `Sword FX`、`模组说明：` → `模组说明`，
+      // 用户看着像名字被截断／漏字（S3 复现 R18 `TRAILING_PUNCT_STRIPPED`）。
+      // 判据：**原文对应端本来就是这些符号 → 译文这一端是合法内容，保留**；原文没有才剥。
+      // 首尾分别判，避免「原文开头有 `-`、结尾没有」时两端一起放行。
+      const srcEdge = String(src == null ? '' : src).trim();
+      if (/^[\-–—,，:：、]/.test(srcEdge)) s = s.replace(/^[ \t]+/, '');
+      else s = s.replace(/^[ \t\-–—,，:：、]+/, '');
+      if (/[\-–—,，:：、]$/.test(srcEdge)) s = s.replace(/[ \t]+$/, '');
+      else s = s.replace(/[ \t\-–—,，:：、]+$/, '');
+      s = s.trim();
       // F-021-31 补充（0.21）：换行**保真**而不是**放纵**。上一条不再吃 `\n` 之后，
       // 模型自己多写的空行会原样留下（真实语料 B-012/014/028/102 四条实测：源内
       // `\n\n` 计数为 0，译文却多出 1~3 个空行）。所以换行结构以源为准：
@@ -1394,16 +1666,39 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     // 汉字段之间不该有半角空格：遮罩后的中文块（『黑暗之魂：重制版』）模型会当成独立短语，
     // 两边补空格 ——「烧焦的契约 黑暗之魂：重制版」「BTZ血红色 界面主题」。
     // 全语料 35/2431；只塌汉字↔汉字，汉字↔数字/英文的空格保留（「第 1 部分」不动）。
-    if (mode === 'mod') s = s.replace(/([\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, (m0, ch, off, whole) => {
-      // F-021-08（0.21）：并列单字之间**刻意留的空格**不能吞（`红 蓝 绿 三色可选`）。
-      // 判据看左邻：当前字左侧不是汉字（开头／空格／标点）＝ 它是个孤立单字，属于
-      // 「单字并列」列举 → 保留空格；左邻是汉字（处在词组内部）才照旧塌陷。
-      // `血红色 界面主题`（左邻「红」是汉字）照塌 —— 那才是本规则要治的粘连。
-      // F-021-31（0.21）：空白类由 `\s+` 收窄成 `[ \t]+`。`\s` 含换行，段落间
-      // `\n\n` 会被这条「汉字间空格塌陷」连带吃掉 —— 长描述的段落结构就是这样丢的。
-      const prev = off > 0 ? whole.charAt(off - 1) : '';
-      return /[\u4e00-\u9fff]/.test(prev) ? ch : m0;
-    });
+    // F-022-01（0.22）：这条规则原来「左邻是汉字就塌」，分不开「词组内部空格」（该塌）与
+    // 「板块标题 + 正文之间的空格」（不该塌）—— 板块标题末字也是汉字，于是
+    // `描述 请说明…` → `描述请说明…`、`品质武器 商家模组` → `品质武器商家模组`、
+    // `准备合作模式 可与…` → `准备合作模式可与…` 全部粘成一句。
+    // 收窄判据靠**原文是否含句读**分流（原文是唯一可靠信号，译文侧无法区分
+    // `Quality weapons`+`Merchant Mod` 与 `Blood Red`+`UI Theme` 这类并列/修饰）：
+    //   · 原文无句读 = 单一名词短语/标题 → 译文里的汉字间空格是遮罩残留或模型误加，照旧塌；
+    //   · 原文有句读 = 多板块/多句 → 汉字间空格可能是板块边界，**只有紧邻术语译文时才塌**
+    //     （那才是 applyTerms 遮罩造成的人为空格，如 `烧焦的契约 黑暗之魂 重制版`）。
+    // 数据：180 条真实模型输出（stage-b-results）A/B 对比只动 3 条且全部是改善
+    // （B-108/B-109/B-152），5 条反例组 5/5（遮罩残留仍塌、无句读真粘连仍塌、三条板块标题保留）。
+    // 探针：D:\测试临时文件夹\f02201-probeD.cjs / f02201-probe.json。
+    if (mode === 'mod') {
+      const srcHasStop = /[.:;!?。：；！？]/.test(String(src == null ? '' : src));
+      s = s.replace(/([\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, (m0, ch, off, whole) => {
+        // F-021-08（0.21）：并列单字之间**刻意留的空格**不能吞（`红 蓝 绿 三色可选`）。
+        // 判据看左邻：当前字左侧不是汉字（开头／空格／标点）＝ 它是个孤立单字，属于
+        // 「单字并列」列举 → 保留空格；左邻是汉字（处在词组内部）才照旧塌陷。
+        // F-021-31（0.21）：空白类由 `\s+` 收窄成 `[ \t]+`。`\s` 含换行，段落间
+        // `\n\n` 会被这条「汉字间空格塌陷」连带吃掉 —— 长描述的段落结构就是这样丢的。
+        const prev = off > 0 ? whole.charAt(off - 1) : '';
+        if (!/[\u4e00-\u9fff]/.test(prev)) return m0;
+        if (!srcHasStop) return ch;
+        // 原文有句读：只认「空格一侧紧邻术语译文」的遮罩残留
+        const lSeg = (whole.slice(0, off + 1).match(/[\u4e00-\u9fff]+$/) || [''])[0];
+        const rSeg = (whole.slice(off + m0.length).match(/^[\u4e00-\u9fff]+/) || [''])[0];
+        for (const t of maskTerms) {
+          if (!t || !t.zh || t.zh.length < 2) continue;
+          if (lSeg.endsWith(t.zh) || rSeg.startsWith(t.zh)) return ch;
+        }
+        return m0;
+      });
+    }
     s = toSimplified(s).trim();
     // 模型有时把路径反斜杠多转义一层（C:\\Users 变成 C:\\\\Users），原文没这层就压平
     if (String(src).indexOf('\\\\') === -1 && s.indexOf('\\\\') !== -1) s = s.replace(/\\\\/g, '\\');
@@ -1421,12 +1716,21 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       // 壳只包住开头一段，于是【】原样贴到界面上（S-070 与 F-013 两轮 e2e 都是稳定复现）。
       // 判据：壳内**不含汉字**（纯外文／占位符／数字）才算模型自造壳；原文本来就用【】
       // 的中文标题由外层 `srcHead` 门挡掉，不会误伤。
-      const mHeadShell = s.match(/^([【「『])\s*([^【】「」『』]{1,40}?)\s*([】」』])\s*([\s\S]+)$/);
-      if (mHeadShell && !/[\u4e00-\u9fff]/.test(mHeadShell[2])) s = mHeadShell[2] + mHeadShell[4];
+      // 抽成可重入：mShell 剥掉外层方括号后才露出内层 `「」`，需要在它之后再跑一次。
+      const stripHeadShell = () => {
+        const mh = s.match(/^([【「『])\s*([^【】「」『』]{1,40}?)\s*([】」』])\s*([\s\S]+)$/);
+        if (mh && !/[\u4e00-\u9fff]/.test(mh[2])) s = mh[2] + mh[4];
+      };
+      stripHeadShell();
       // 方括号 JSON 壳（review4）：模型把译文包成 [“模组内容”] / ["Mod Content"] 的壳，
       // 原文并没有方括号 → 剥掉。壳内不能含方括号，否则会把 [b]…[/b] 的标签本尊吃掉。
-      const mShell = s.match(/^\[\s*["“”']*\s*([^\[\]【】「」『』]+?)\s*["“”']*\s*\]$/);
-      if (mShell && mShell[1].trim()) s = mShell[1].trim();
+      // F-022-44（0.22）：中段原来把 `「」` 也排除在外，于是 `[「ArchiveXL」服装模组]`
+      // 这条壳一个字符都匹配不上，方括号原样贴到界面（S8 F07 的 html/ui 格）。
+      // 放开 `「」`（`『』` 不放：那是 applyTerms 遮罩壳，repairStruct 已无条件清掉）；
+      // 剩下的 `「X」Y` 由上面的 mHeadShell 接着剥（它认 `「` 开头、壳内不含汉字时剥）。
+      // 原文本来就用 `[` 的情形由外层 `srcHead` 门挡掉（srcHead 以 `[` 开头就不进本段）。
+      const mShell = s.match(/^\[\s*["“”']*\s*([^\[\]【】『』]+?)\s*["“”']*\s*\]$/);
+      if (mShell && mShell[1].trim()) { s = mShell[1].trim(); stripHeadShell(); }
     }
     // 模型也爱给游戏名/作品名套《》（实测游戏卡片显示成「《我的夏日座驾》」），原文没有就去掉
     if (s.indexOf('《') === 0 && s.indexOf('》') === s.length - 1 && String(src).indexOf('《') === -1) {
@@ -1511,6 +1815,11 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       if (x == null) return null;
       if (typeof x === 'string' && /^(null|undefined)$/i.test(x.trim())) return null;
       const raw = String(x);
+      // F-022-45（0.22）：批量数组路径原来**一条判据都不过**，模型整批吐
+      // `["作为 AI 语言模型，我不能翻译这段文字。", …]` 时这些串被当译文写进缓存
+      // （实测 `leakedB:true`、`rejectsB:[]`、界面出现整句 AI 拒答且不计失败）。
+      // 与单条兜底共用同一判据；命中就打回原文并计一次拒收，让上层重试。
+      if (looksMetaText(raw, texts[i])) return markReject(texts[i]);
       const box = boxes[i];
       // 占位符被模型吃掉 = 路径没了。宁可这条留英文，也不要吐出坏路径让人照着删文件
       if (box && box.map.size) {
@@ -1634,12 +1943,9 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     // 说明文字专属措辞（`JSON 数组`／`不是 JSON`）、两条长度失控（短标签回几百字、6 倍+200）。
     // 6420 条出厂译文（pack 6185 + domCache 235）实测三条合计误伤 0；『抱歉』『请注意』
     // 这类会出现在正常译文里（20/65 条命中），一律不进判据。
-    const looksMeta = /不是\s*JSON|JSON\s*数组|返回的?(?:是)?\s*JSON/i.test(raw)
-      || (src.length < 40 && raw.length > 300)
-      || (src.length < 120 && raw.length > src.length * 6 + 200);
-    // `raw !== src` 才拦：源文本身就是中文（含「JSON 数组」这种字面）时那是回声，
-    // 应当走下面「无需翻译」的原样返回，不该被当成说明文字打回。
-    if (looksMeta && raw !== src) throw new Error('模型回复是说明文字不是译文: ' + raw.slice(0, 200));
+    // F-022-45（0.22）：判据抽成模块级 `looksMetaText`，批量数组路径也用它（见下方 map）。
+    // 判据明细与误伤数据的记录都在那个函数上方。
+    if (looksMetaText(raw, src)) throw new Error('模型回复是说明文字不是译文: ' + raw.slice(0, 200));
     if (raw !== src && structurallyOk) {
       const box0 = boxes[0];
       if (box0 && box0.map.size) {
@@ -2452,12 +2758,17 @@ module.exports = {
   normalizeCaseKeepMasks,
   toSimplified,
   extractJsonArray,
+  looksMetaText,
+  NON_LATIN_WORD_RE,
+  hasNonLatinWord,
   splitByBudget,
   splitIndexed,
   pickModel,
   probeContext,
   isLocalBase,
   endpointProfileOf,
+  extraBodyFields,
+  isExtraBodyReject,
   estInputTokens,
   learnCtxFrom400,
   _ctxCache: () => ctxCache,
