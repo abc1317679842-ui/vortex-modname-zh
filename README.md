@@ -7,7 +7,7 @@
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT%20%2B%20CC%20BY--NC--SA-green)
 
-> 界面汉化 6372 条（语言包实际写入条数，可在 `%APPDATA%\Vortex\locales\zh\_vortex-modname-zh.json` 的 `entries` 字段核对）/ 游戏固定译名 759 条 / 模组名、合集名、更新日志走 AI 翻译
+> 界面汉化 6372 条（语言包实际写入条数，可在 `%APPDATA%\Vortex\locales\zh\_vortex-modname-zh.json` 的 `entries` 字段核对）/ 游戏固定译名 759 条 / 模组名、合集名、更新日志走 AI 翻译 / Vortex 新版浏览页（Browse）的筛选、排序、分页、模组详情也已中文化
 
 📦 **本扩展也已发布到 Nexus Mods：[Vortex Full Chinese Localization - AI Mod Name Translation](https://www.nexusmods.com/site/mods/2475)**
 
@@ -70,6 +70,7 @@
 | 位置 | 效果 |
 |---|---|
 | **界面** | 菜单、按钮、对话框、设置项、提示语 —— 全部中文 |
+| **浏览页（Browse）** | Vortex 新版的模组浏览页：筛选、排序、分页、模组详情、手动安装这些按钮与选项，以及「N results」「Go to page N」这类运行时拼出来的提示 |
 | **扩展页面** | 第三方扩展注册的页面标题（含 `["LogicMods Load Order"]` 这种 JSON 壳）、硬编码文案 |
 | **游戏列表** | 759 条固定中文名（Vortex 联网后支持 600+ 款，未收录的走模型兜底），命中即 0 token |
 | **模组 / 合集** | 模组名、合集名、合集介绍、安装说明 |
