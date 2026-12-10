@@ -2,6 +2,11 @@
 
 const fs = require('fs');
 const path = require('path');
+// 只用来读网卡状态判断「本机有没有可用网络连接」（F-023-46f）。
+// 不发任何探测请求：网卡层判断零成本，也避免为「有没有网」多发一次请求。
+const os = require('os');
+// 用来判断「本机整体上有没有网」：解析一个中立域名，目标地址解析失败不算数。
+const dnsMod = require('dns');
 const core = require('./translate-core');
 // 0.18：出口判据（工具词丢失检测）。解构到模块级，函数体内用 typeof 防御式调用 ——
 // 沙箱抽取 downloadTargetOf 时只需在 deps 里注入同名函数即可测试，不依赖 core 对象。
@@ -21,12 +26,45 @@ let CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 let CACHE_PATH = path.join(DATA_DIR, 'cache.json');
 let DOM_CACHE_PATH = path.join(DATA_DIR, 'domCache.json');
 let COLLECT_PATH = path.join(DATA_DIR, 'collected.json');
+let SUSPECT_SEEN_PATH = path.join(DATA_DIR, 'suspect-seen.json');   // cjk 可疑块跨会话去重指纹
 let FAIL_PATH = path.join(DATA_DIR, 'failCache.json');
 let LOG_PATH = path.join(DATA_DIR, 'translator.log');
 let SEED_SKIP_PATH = path.join(DATA_DIR, 'seed-skip.json');   // 用户点过「清空缓存」后别再灌种子
 let NAME_FAIL_PATH = path.join(DATA_DIR, 'nameFail.json');    // 模组名 give-up 记账（烧模型的有界退让）
 let WORD_PATH = path.join(DATA_DIR, 'wordCache.json');        // 词级补翻词表（Gwent → 昆特牌）
-let GATE_SHOWN_PATH = path.join(DATA_DIR, 'gate-shown.json'); // 升级首启「模型连不上」弹窗已提示过的版本
+// 自产通知文案副本（F-023-59）：我们发过的通知文案，落一份到磁盘。
+// 为什么不能只放内存：热重载扩展（设置里关掉再启用，不关窗）会重建模块 → 内存表清空，
+// 而页面上的永久卡（带「知道了」的异常通知）可能还挂着 → 那段中文认不出是「我们自己说的」，
+// 一旦和英文混在同一块就会被整块送翻（白烧一次调用 + 写一条 domCache 脏条目）。
+let SELF_NOTICE_PATH = path.join(DATA_DIR, 'self-notices.json');
+// 「模型不可用」这件事交代过没有（F-023-46，二态 + 配置指纹）。
+// 记录形如 {fp, code, ver, at}：
+//   有记录（同 fp 同 code）→ 已经让他知道过了：启动不再弹，只有他**主动点翻译**又失败时才再弹。
+//   无记录 / fp 变了 / code 变了 → fresh，该弹就弹。
+// 这里**没有**「永久静音」状态：他要是不用翻译，就永远触发不到弹窗，天然不会再烦他；
+// 真做了个「不再提示」按钮，反而会让他以为「我把所有提示都关了」，而作用域又只是这一份配置 —— 只会制造误解。
+// fp 是接口地址 / 模型名 / 密钥的指纹：用户改了配置就视为「新问题」，自动重新交代。
+// 版本号只记录、不参与判断 —— 「每版一次」只是没有指纹时的近似手段，有指纹就该以指纹为准。
+let GATE_SHOWN_PATH = path.join(DATA_DIR, 'gate-shown.json');
+// extVerOf() 读不出来（info.json 读失败，extVerOf 明确不缓存、下次重试）时的内存兜底。
+// 不能拿空串去比落盘记录：'' === '' 会把「没版本号」误判成「本版已提示过」，
+// 反过来不做判断又会每次都弹。统一成「本会话一次」，下次启动再看。
+let gateShownThisSession = false;
+// A2（会话静默窗口①）：落盘失败时的会话兜底必须绑定**配置指纹**，不能只用一个布尔。
+// 以前：本会话 markGate 过一次就 gateShownThisSession=true，用户改了配置（fp 变）、
+// readGateRecord 因指纹不符返回 null，gateState 退回这个 true → 判 acked → 新配置错了
+// 一声不吭直到重启。现在记住「这次交代是在哪份配置上」，指纹变了就视为 fresh。
+// 不在这里直接调 cfgFingerprint()：它在文件下方才定义，模块级初始化会踩 TDZ。
+let gateShownFp = '';
+// A3（会话静默窗口②）：按 code 记账的 preGateNotified 同样得跟着配置指纹走，
+// 否则用户改配置后自动路径仍认为「这条提示过了」。fp 单点仍是 cfgFingerprint()。
+let preGateNotifiedFp = '';
+// 闸门卡还没真发出去（在补发队列里）的 code —— 等 flushPendingNotice 真发成功了才落「已交代」，
+// 否则「通知没发出去、记录已写」会让这份配置的这类错误永久静默（0.24 终审 D 修4）。
+// 只存一个 code：两条不同错误接连排队时后写覆盖前写，前者下次会重复发一次。
+// 取舍明确——宁可重复提示，不可像以前那样通知丢了记录已写、从此永久静默。
+let gatePendingCode = '';
+let rebuildWaitNotified = false;   // 「正在等翻译腾空」本会话只交代一次（_rebuild 没销账时会每次启动撞上）
 // 以下是随包发布的静态资源，永远读扩展目录
 const SEED_PATH = path.join(EXT_DIR, 'domCache.seed.json');
 const GAME_NAMES_PATH = path.join(EXT_DIR, 'gamenames.json');
@@ -56,7 +94,7 @@ function pickSeedUiTerms(raw, cap) {
     if (k.length > lim) continue;
     const v = String(raw[k] == null ? '' : raw[k]).trim();
     if (!v || v === k) continue;
-    if (!/[\u4e00-\u9fa5\u3400-\u4dbf]/.test(v)) continue;
+    if (!/[\u4e00-\u9fff\u3400-\u4dbf]/.test(v)) continue;
     out[k] = v;
   }
   return out;
@@ -75,8 +113,21 @@ function seedUiTerms() {
 }
 
 
-const CJK = /[\u4e00-\u9fa5\u3400-\u4dbf]/;
+// 汉字判据的常量统一在这里。0.24 终审 A：上界原写成 \u9fa5，漏了 U+9FA6–U+9FFF
+// （CJK 统一表意文字区块的最后 90 个码位，`龦`、`鿍` 这类字就在里面），于是同一个
+// 「显示名已含汉字」的判断，有的地方认、有的地方（本常量）不认。
+// 现在：正文区 4E00–9FFF + 扩展 A 3400–4DBF。另有 15 处内联同区间写法
+// （历史遗留，2026-12-10 已全部对齐到 \u9fff：本文件 13 处 + dom-translator 2 处）。
+const CJK = /[\u4e00-\u9fff\u3400-\u4dbf]/;
 const LATIN = /[A-Za-z]/;
+
+/** 剥掉 core 随错误串带上来给**诊断**看的分类标记（[K=XX] / [A=xxx]）。
+ *  0.24 反审（修5）：这些标记是内部结论编码，拼给用户看不该露原文
+ *  （「HTTP 401 {"error":"x"} [A=key]」）。**唯一定义**，显示点一律调这里，
+ *  不许在几处各写一条正则 —— 漏一处就会漏一种标记。 */
+function stripKindTag(s) {
+  return String(s == null ? '' : s).replace(/\s*\[(?:K|A)=[A-Za-z]+\]/g, '');
+}
 
 // 模组名 give-up 记账上限：同一名字试满这么多次就不再烧模型（TTL 过后的旧账重新计数）
 const NAME_FAIL_MAX = 3;
@@ -412,6 +463,7 @@ function useDataDir(dir) {
   CACHE_PATH = path.join(dir, 'cache.json');
   DOM_CACHE_PATH = path.join(dir, 'domCache.json');
   COLLECT_PATH = path.join(dir, 'collected.json');
+  SUSPECT_SEEN_PATH = path.join(dir, 'suspect-seen.json');
   FAIL_PATH = path.join(dir, 'failCache.json');
   LOG_PATH = path.join(dir, 'translator.log');
   // 换了日志文件就必须让轮转计数重新 stat —— 否则 logBytes 还记着上一个目录那个文件的
@@ -420,6 +472,7 @@ function useDataDir(dir) {
   SEED_SKIP_PATH = path.join(dir, 'seed-skip.json');
   NAME_FAIL_PATH = path.join(dir, 'nameFail.json');
   WORD_PATH = path.join(dir, 'wordCache.json');
+  SELF_NOTICE_PATH = path.join(dir, 'self-notices.json');
   GATE_SHOWN_PATH = path.join(dir, 'gate-shown.json');
   USER_KEEP_PATH = path.join(dir, 'userKeep.json');
   FIXED_PATH = path.join(dir, 'fixed.json');
@@ -430,7 +483,7 @@ function useDataDir(dir) {
 function migrateFromExtDir() {
   if (DATA_DIR === EXT_DIR) return 0;
   let n = 0;
-  for (const name of ['config.json', 'cache.json', 'domCache.json', 'collected.json', 'failCache.json', 'nameFail.json', 'wordCache.json', 'userKeep.json', 'fixed.json']) {
+  for (const name of ['config.json', 'cache.json', 'domCache.json', 'collected.json', 'failCache.json', 'nameFail.json', 'wordCache.json', 'userKeep.json', 'fixed.json', 'seed-skip.json']) {
     const dest = path.join(DATA_DIR, name);
     const src = path.join(EXT_DIR, name);
     try {
@@ -1112,10 +1165,10 @@ async function healStaleCacheEntries() {
       log('info', 'stale cache dropped', { key: k, was: before });
     }
   }
-  if (fixed || dropped) {
-    saveJson(CACHE_PATH, cache, 'stale cache drop');
-  }
-  log('info', 'stale cache healed', { seen: hits.length, fixed, dropped, dirtyKeys });
+  let healedSaved = true;
+  if (fixed || dropped) healedSaved = saveJson(CACHE_PATH, cache, 'stale cache drop');
+  // 写盘失败就不宣布「healed」：内存改了盘没落，重启旧账照旧（saveJson 自己已记 error）
+  if (healedSaved) log('info', 'stale cache healed', { seen: hits.length, fixed, dropped, dirtyKeys });
   return fixed + dropped + dirtyKeys;
 }
 
@@ -1210,9 +1263,9 @@ function modNameOk(raw, out) {
       //   于是：`Skyrim HD → 《Skyrim》HD版`（HD 在原文）放；`Super Mod → “Super Mod”版本2.0`（2.0 不在原文）拒。
       //   ⚠ 自审实录：第一版剥标点时把 `.` 也剥了 → `版本2.0` 的 latinTail 变成 `20`，
       //   在原文 `SKSE 2.0` 里当然找不到，三族误杀依旧（专项当场 3 红）。号点必须留着。
-      const tail = String(qm[1] || '').replace(/[^0-9A-Za-z._\-\u4e00-\u9fa5]/g, '');
-      const cjkTail = (tail.match(/[\u4e00-\u9fa5]/g) || []).join('');
-      const latinTail = tail.replace(/[\u4e00-\u9fa5]/g, '');
+      const tail = String(qm[1] || '').replace(/[^0-9A-Za-z._\-\u4e00-\u9fff]/g, '');
+      const cjkTail = (tail.match(/[\u4e00-\u9fff]/g) || []).join('');
+      const latinTail = tail.replace(/[\u4e00-\u9fff]/g, '');
       const tailCjk = cjkTail.length;
       //   F-022-88（全量审计第二轮）：泛称表只到 2 字，角色词（管理器/加载器/编译器/编辑器 = 3 字，
       //   框架/助手 = 2 字但不在表里）整族从 R2b 漏过去 —— 「Super Mod」管理器、
@@ -1264,7 +1317,7 @@ function modNameOk(raw, out) {
   const asciiOf = (s) => (String(s).match(/[A-Za-z0-9._]+/g) || []).join('');
   const aSrc = asciiOf(src);
   const aZh = asciiOf(zh);
-  const cjkN = (zh.match(/[\u4e00-\u9fa5\u3400-\u4dbf]/g) || []).length; // 必须带 g：非全局 match 只回第一个
+  const cjkN = (zh.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []).length; // 必须带 g：非全局 match 只回第一个
   // R3 只在两参模式生效：单参自判时 src 就是 zh，「原文照抄 + ≤2 汉字凑数」退化成
   // 「≤2 汉字就拒」，会把 `样例42` 这种合法短译名误杀（probe 组 6 实录）——
   // 单参模式下真有照抄残留由下面的残留规则管（Remastered版 / Gwent卡牌12 都拦得住）。
@@ -1339,7 +1392,7 @@ function modNameOk(raw, out) {
   //   ② 原文里以完整词出现（拼错的 Il2CppInteropXXXX 不算）；
   //   ③ 译文至少有 3 个汉字（JohnnyGuitar NVSE 模组 只有 2 个汉字，那是凑数，照旧拒）。
   const srcWordSet = new Set(String(src).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
-  const zhCjkN = (String(zh).match(/[\u4e00-\u9fa5]/g) || []).length;
+  const zhCjkN = (String(zh).match(/[\u4e00-\u9fff]/g) || []).length;
   const properNoun = (r) => {
     if (/[_.]/.test(r)) return false;
     if (zhCjkN < 3) return false;
@@ -1362,7 +1415,7 @@ function modNameOk(raw, out) {
   //   `CommonLibSSE 框架工具`（4 字）实测全部放行，等于门槛写成了漏网口。
   //   上限去掉：真正的护栏是 `allFiller`（每个汉字都必须被泛称/角色词恰好吃掉），
   //   长度本身不是判据。副作用面只在「原文含 ≥12 字符登记品牌」这 30 条 keep 上。
-  const zhOnly = String(zh).replace(/[^\u4e00-\u9fa5]+/g, '');
+  const zhOnly = String(zh).replace(/[^\u4e00-\u9fff]+/g, '');
   if (runs.length && zhOnly.length > 0) {
     // F-022-72（S1b v2 收敛，2026-12-08）：泛称必须分两类，v1 一刀切误杀了
     //   UIExtensions → UIExtensions 汉化、UnityExplorer → UnityExplorer 工具（专项测试 2 红实证）。
@@ -1506,7 +1559,7 @@ function modNameOk(raw, out) {
   //   F-022-89（全量审计第二轮）：尾巴表只写了简体 —— `譯文說明`/`譯名統一`/`譯名備註`/`譯計名`
   //   实测 4 条全放（译/譯 已兼容、尾巴没兼容，等于繁体形态只做了一半）。补繁体尾巴：
   //   說明/一覽/統一/備註/備注/簡介/匯總/註釋/註解。简体正例与繁体正例（`譯名對照`）都不受影响。
-  const metaLeak = /(?<![意音])(?:译|譯)[\s\u3000·・\-–—_、，。：:]*(?:\d+)?[\s\u3000·・\-–—_、，。：:]*[文名](?:(?:[\s\u3000·・\-–—_]*)(?:如|说明|說明|一览|一覽|统一|統一|备注|備註|備注|列表|简介|簡介|汇总|匯總|注释|註釋|註解)|(?![\u4e00-\u9fa5]))/;
+  const metaLeak = /(?<![意音])(?:译|譯)[\s\u3000·・\-–—_、，。：:]*(?:\d+)?[\s\u3000·・\-–—_、，。：:]*[文名](?:(?:[\s\u3000·・\-–—_]*)(?:如|说明|說明|一览|一覽|统一|統一|备注|備註|備注|列表|简介|簡介|汇总|匯總|注释|註釋|註解)|(?![\u4e00-\u9fff]))/;
   if (metaLeak.test(zh) && (single || !metaLeak.test(src))) return false;
   // F-022-87：相邻重复泛称原来只在 heal 的 usable 里有闸，主通道没有 ——
   //   `Geralt → 杰洛特版本版本` 主通道放行、heal 拒收，同一判据两种结论。
@@ -2149,7 +2202,7 @@ function cacheKeyOf(text) {
     key = c;
   }
   // CJK 正则用 typeof 守卫：audit2 / v9 的老沙箱只抽了本函数、没注 CJK 常量。
-  const cjk = typeof CJK !== 'undefined' ? CJK : /[\u4e00-\u9fa5\u3400-\u4dbf]/;
+  const cjk = typeof CJK !== 'undefined' ? CJK : /[\u4e00-\u9fff\u3400-\u4dbf]/;
   if (cjk.test(key)) return '';
   return key;
 }
@@ -2249,6 +2302,13 @@ function pruneDomCacheNames() {
   let gone = 0;
   for (const k of Object.keys(domCache)) {
     if (k === '_ver') continue;
+    // G3-②（0.24 修复轮）：含伪标签/占位符的序列化单元是 noop 标记（cleanStaleCache
+    // 同款豁免），plain 剥完可能恰好撞上模组名签名表 → 被当模组名条目删掉 =
+    // 标记丢失 = 重启后重送模型。序列化单元不是模组名译文（D1 管的是纯文本名）。
+    // 0.24 终审 A：判据必须与 cleanStaleCache（dom-translator.js:319）**逐字符一致** —
+    // 那边是 `v === k && 形态`，这里原先只看键，等于把「值≠键的序列化条目」也宽放了
+    // （那种条目是旧版污染，cleanStaleCache 会照清）。同一件事两个判据 = 迟早分裂。
+    if (domCache[k] === k && /<i\d+>|\{\{\d+\}\}/.test(k)) continue;
     const plain = plainForName(k);
     if (!plain) continue;
     // F2 豁免（必须排在 isName 之前）：`<游戏名> Vortex Extension` 这类扩展显示名。
@@ -2578,8 +2638,9 @@ function keepNameEn(text, opts) {
   // 批模式也逐条删内存键，落盘统一在 finalize 里做一次
   dropTranslation(t);
   if (!batched) {
-    saveJson(CACHE_PATH, cache, 'keepName cache drop');
-    log('info', 'name kept as english', { name: t.slice(0, 60), restored });
+    // !== false 而非裸真值：keep-en-batch-test 的 saveJson 桩不返回值（建模「被调用过」）；
+    // 生产 saveJson 恒为布尔（true/false），false = 真失败，两者在此口径下等价
+    if (saveJson(CACHE_PATH, cache, 'keepName cache drop') !== false) log('info', 'name kept as english', { name: t.slice(0, 60), restored });
   }
   return { kept: true, restored, name: t };
 }
@@ -2614,8 +2675,7 @@ function finalizeKeepNamesBatch(names) {
       }
     }
   } catch (e) { log('error', 'keepName restore batch', String(e)); }
-  saveJson(CACHE_PATH, cache, 'keepName cache drop batch');
-  log('info', 'names kept as english', { count: names.length, restored });
+  if (saveJson(CACHE_PATH, cache, 'keepName cache drop batch') !== false) log('info', 'names kept as english', { count: names.length, restored });
   return { restored };
 }
 
@@ -2643,9 +2703,9 @@ function unkeepName(text, opts) {
   // 重翻会原样退回英文，用户看到的就是「取消了还是英文」。
   // v16 F-v16-04：批量模式只改内存，落盘 / 重建 / 日志由 finalizeUnkeepBatch 一次付清。
   if (!batched) {
-    saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: list }, 'userKeep remove');
+    const unkeptSaved = saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: list }, 'userKeep remove');
     try { mergeRuntimeTerms(); } catch (e) { log('warn', 'rebuild keep names fail', String(e)); }
-    log('info', 'name unkept', { name: String(firstName).slice(0, 60), dropped: gone.length, left: list.length });
+    if (unkeptSaved) log('info', 'name unkept', { name: String(firstName).slice(0, 60), dropped: gone.length, left: list.length });
   }
   if (keepEnSetRef) {
     for (const x of Array.from(keepEnSetRef)) if (normKey(String(x)) === nk) keepEnSetRef.delete(x);
@@ -2669,9 +2729,10 @@ function finalizeUnkeepBatch(n) {
 function clearUserKeep() {
   const list = userKeepList();
   const n = list.length;
+  let keepClearedSaved = true;
   if (n > 0) {
     list.length = 0;
-    saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: [] }, 'userKeep clear');
+    keepClearedSaved = saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: [] }, 'userKeep clear');
   }
   try { mergeRuntimeTerms(); } catch (e) { log('warn', 'rebuild keep names fail', String(e)); }
   // 只重建、不 clear()：keepEnSetRef 里混着出厂词库 gameKeep，
@@ -2682,7 +2743,7 @@ function clearUserKeep() {
       [].concat(gameKeep || [], userKeepList()).filter((x) => typeof x === 'string' && x.trim())
     );
   }
-  log('info', 'user keep cleared', { n });
+  if (keepClearedSaved) log('info', 'user keep cleared', { n });
   return n;
 }
 // 「重新翻译此名」：只清这一条的缓存（模组名缓存 + domCache 里含它的键 + 失败名单），只重翻这一条
@@ -2751,7 +2812,10 @@ function scheduleRetranslate(keys) {
         log('info', 'retranslate nothing to do', { n: wanted.length, name: wanted[0].slice(0, 40) });
         return;
       }
-      Promise.resolve(translate(items, { manual: true })).catch((e) => log('warn', 'retranslate fail', String(e)));
+      // dialogOnce：这条是**内部重排**（启动时名字没贴上 / 取消保留后的补偿重翻），
+      // manual:true 只借用它的「强制重翻」语义，不代表用户此刻点了按钮。
+      // 不带 dialogOnce 就会被 gateModel 当成手动动作 → 每次启动弹一整窗（2026-12-09 真机第三次撞到）。
+      Promise.resolve(translate(items, { manual: true, dialogOnce: true })).catch((e) => log('warn', 'retranslate fail', String(e)));
     } catch (e) { log('warn', 'retranslate retry fail', String(e)); }
   };
   fire(20);   // 最多等 30 秒（20 × 1.5s），批量批次跑完就接上
@@ -2846,7 +2910,61 @@ function cacheEntryCount(dict) {
 }
 
 function readJson(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; }
+  const shortName = String(file).replace(/^.*[\\/]/, '');
+  const tmpFile = file + '.tmp';
+  // ① 读主文件
+  let raw = null;
+  let readErr = null;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { readErr = e; }
+  // ⑤ 空文件（'' 或纯空白）按解析失败处理，但不写 error（可能是刚建好的空文件）
+  const isEmpty = readErr == null && String(raw).trim() === '';
+  let parsed = null;
+  let parsedOk = false;
+  let parseErr = null;
+  if (readErr == null && !isEmpty) {
+    try { parsed = JSON.parse(String(raw)); parsedOk = true; }
+    catch (e) { parseErr = e; }
+  }
+  if (parsedOk) return parsed;
+  // ②③④ 主文件缺失 / 空 / 解析失败 → 先试 .tmp：writeJson 先写 tmp 再 rename，
+  //    写盘被打断时完整副本还在 tmp 里 —— 这是用户数据的最后救命通道。
+  //    realCorrupt = 主文件存在且内容真的坏（ENOENT 与空文件都不算，不许报错）
+  const realCorrupt = parseErr != null || (readErr != null && readErr.code !== 'ENOENT');
+  let tmpRaw = null;
+  try { tmpRaw = fs.readFileSync(tmpFile, 'utf8'); } catch (e) { /* tmp 不存在或不可读 */ }
+  if (tmpRaw != null && String(tmpRaw).trim() !== '') {
+    try {
+      const v = JSON.parse(String(tmpRaw));
+      const errStr = parseErr ? String(parseErr).slice(0, 120)
+        : (readErr ? String(readErr).slice(0, 120) : 'empty');
+      // 沙箱兼容：抽取测试只注入 fs，log 缺席时静默跳过（生产环境恒有定义）
+      if (typeof log === 'function') log('warn', 'json recovered from tmp', { file: shortName, err: errStr });
+      try { fs.copyFileSync(tmpFile, file); } catch (e2) { /* 回写失败不影响已救回的数据 */ }
+      return v;
+    } catch (e) { /* tmp 也是半截写坏的，继续降级 */ }
+  }
+  // ③ 主文件 ENOENT / 空文件 → 静默返回 fallback（首次运行，不许报 error）
+  // ④ 主文件真损坏且 tmp 也救不回 → error
+  if (realCorrupt && typeof log === 'function') {
+    // 坏文件留底（0.24 G6-1，审计 6C-1 根因防护）：readJson 回落 fallback 后，
+    // 调用方下一次 save() 就会把默认值写盘覆盖主文件 —— 不备份则用户真实配置
+    // 永久丢失。只留第一份（existsSync 判重），否则每次启动都堆一个 .corrupt。
+    // 备份失败不影响主流程，更不影响返回 fallback。
+    // 日志键名避开旧轮转备份系统的标识（log-channel-test.js:218 的封口断言禁该词
+    // 回潮，2026-10-26 用户拍板拆的是轮转备份，不是这个一次性留底）：corruptBackedUp
+    // 与该正则无词边界交集，安全。
+    let savedBad = false;
+    try {
+      const bad = file + '.corrupt';
+      if (!fs.existsSync(bad)) { fs.copyFileSync(file, bad); savedBad = true; }
+    } catch (e2) { /* 备份失败不影响主流程 */ }
+    log('error', 'json unreadable', {
+      file: shortName,
+      err: String(parseErr || readErr).slice(0, 120),
+      corruptBackedUp: savedBad,
+    });
+  }
+  return fallback;
 }
 
 /** 同步睡 ms 毫秒。Windows 上 rename 抛 EPERM/EBUSY 多半是瞬时的（杀软扫描完就放手），
@@ -2918,12 +3036,85 @@ function writeJson(file, data) {
 // 留痕能力没丢：写盘失败有 saveJson 记 not persisted，缓存被清有
 // cleaned / reset for new version / purged 三类日志。**不要再加回来。**
 
+// 写盘连续失败计数（G1-b）：60+ 个调用点全部丢弃 saveJson 的返回值，写盘失败时
+// 用户界面上完全看不见。连续失败 ≥3 次且距上次通知超 5 分钟 → 弹宿主通知。
+// 计数状态必须跨调用共享，所以放模块级；抽取沙箱只注入 writeJson/log 时它们缺席，
+// saveJson 内部用 typeof 守卫退回旧行为（见函数内注释）。
+let persistFailStreak = 0;
+let persistFailNotifiedAt = 0;
+
+// 通知文案用：saveJson 第三参 what 是内部代号（'settings save' / 'dom cache prune' …），
+// 直接拼给用户看就是天书。G1 修补：全部翻成「在说哪个文件」的人话，认不出的兜底「翻译数据」。
+// 只在失败通知分支里引用（那一支已被 typeof persistFailStreak 守卫拦住，沙箱抽取不触发）。
+const PERSIST_WHAT_ZH = {
+  'brand cache purge': '品牌词坏译文缓存',
+  'extension names seed': '扩展名种子译文',
+  'dirty cache keys drop': '脏缓存键',
+  'stale cache drop': '陈旧缓存键',
+  'dom cache prune': '界面译文缓存',
+  'fixed add': '已固定名字名单',
+  'fixed remove': '已固定名字名单',
+  'userKeep add': '保留英文名单',
+  'keepName cache drop': '模组名译文缓存',
+  'userKeep add batch': '保留英文名单',
+  'keepName cache drop batch': '模组名译文缓存',
+  'userKeep remove': '保留英文名单',
+  'userKeep remove batch': '保留英文名单',
+  'userKeep clear': '保留英文名单',
+  'keepName domCache drop': '界面译文缓存',
+  'keepName failCache drop': '翻译失败名单',
+  'unkeep retranslate cache drop batch': '模组名译文缓存',
+  'unkeep retranslate domCache drop batch': '界面译文缓存',
+  'unkeep retranslate failCache drop batch': '翻译失败名单',
+  'settings save': '设置',
+  'settings save flush': '设置',
+  'self notices': '通知记录副本',
+  'gate explained': '闸门说明记录',
+  'dl cache write': '下载文件名译文缓存',
+  'restore all': '模组名缓存',
+  'translate done': '模组名译文缓存',
+  'nameFail bump': '难译名字退让账',
+  'nameFail clear': '难译名字退让账',
+  'forceAll nuke': '模组名译文缓存',
+  'retranslate cleared': '模组名译文缓存',
+  'retranslate fresh': '重翻译文缓存',
+  'rebuild flag cleared by fresh success': '重建标记',
+  'selected retranslate cache drop': '选中模组的译文缓存',
+  'translateAll batch': '模组名译文缓存',
+  'fail revive': '翻译失败名单',
+  'fail record': '翻译失败名单',
+  'rebuild flag cleared': '重建标记',
+  'dom cache purge': '界面译文缓存',
+  'seed skip write': '种子跳过标记',
+  'fail cache purge': '翻译失败名单',
+  'cache purge': '模组名译文缓存',
+  'nameFail purge': '难译名字退让账',
+  'dom cache purge only': '界面译文缓存',
+  'cache normalize': '模组名译文缓存',
+  'namefail normalize': '难译名字退让账',
+  'word cache drop keep-en': '词级补翻词表',
+  'word cache write': '词级补翻词表',
+  'dom cache write': '界面译文缓存',
+  'seed skip on version reset': '种子跳过标记',
+  'fail cache write': '翻译失败名单',
+  'cache reset for new version': '模组名译文缓存',
+  'nameFail reset for new version': '难译名字退让账',
+  'dom cache flush': '界面译文缓存',
+  'collected': '采集素材',
+  'dom fail save': '界面翻译失败名单',
+  'dom cache save': '界面译文缓存',
+  'games available dump': '游戏列表导出',
+  'glossary drift audit': '词库漂移审计',
+  'glossary drift drop': '词库漂移审计',
+};
+
 /** writeJson 的「必留痕」包装。
  *
  * writeJson 自己失败时会 log('error')，但它返回 bool，而 13 处调用点写的是
  * `try { writeJson(...) } catch (e) {}` —— 于是紧跟其后的 log('info', '... purged', {n})
  * 照样宣布成功。日志里「真写进去了」和「没写进去」长得一模一样，用户攒的译文
- * 丢得无声无息（审计 N4）。这里统一补一条 warn，让没落盘这件事在日志里看得见。
+ * 丢得无声无息（审计 N4）。这里统一补一条留痕，让没落盘这件事在日志里看得见。
+ * G1-b 起失败日志从 warn 升 error 并带 streak；连续 ≥3 次再升级到宿主通知。
  */
 function saveJson(file, data, what) {
   let ok = false;
@@ -2934,8 +3125,54 @@ function saveJson(file, data, what) {
     log('error', 'save threw', { what, err: String(e).slice(0, 120) });
     return false;
   }
-  if (!ok) log('warn', 'not persisted', { what, file: String(file).replace(/^.*[\\/]/, '') });
-  return ok;
+  if (ok) {
+    if (typeof persistFailStreak === 'number') {
+      // G1 修补（P1-2）：写盘恢复成功 → 主动撤掉「译文没能存到磁盘」那张卡。
+      // 计数器必须先归零再撤卡：clearAnomaly → forgetSelfNotice → selfFileSave 会
+      // 再进一次 saveJson，若此时计数还没清，成功分支会再次撤卡 → 无限递归。
+      const wasNotified = persistFailStreak > 0 && persistFailNotifiedAt > 0;
+      persistFailStreak = 0;
+      persistFailNotifiedAt = 0;
+      if (wasNotified) {
+        // 曾经报过「存不进去」，现在写成功了 → 立刻撤掉那张卡，别让用户修好了还看着红卡
+        try { if (typeof clearAnomaly === 'function') clearAnomaly(['modname-zh-persist']); } catch (e) { /* 撤不掉不影响写盘 */ }
+      }
+    }
+    return true;
+  }
+  if (typeof persistFailStreak !== 'number') {
+    // 抽取沙箱只注入 writeJson/log（模块级计数器不在作用域）→ 退回旧行为。
+    // 生产环境 persistFailStreak 恒为数字，永远走下面这条升级路径。
+    if (!ok) log('warn', 'not persisted', { what, file: String(file).replace(/^.*[\\/]/, '') });
+    return false;
+  }
+  persistFailStreak++;
+  // 连续失败：日志从 warn 升 error，带上 streak，让「没落盘」在日志里刺眼地显眼
+  log('error', 'not persisted', { what, file: String(file).replace(/^.*[\\/]/, ''), streak: persistFailStreak });
+  if (persistFailStreak >= 3 && Date.now() - persistFailNotifiedAt > 5 * 60 * 1000) {
+    persistFailNotifiedAt = Date.now();
+    // 文案不用 \n：宿主铃铛行内渲染，换行会被压成空格
+    // what 是内部代号 → 翻成人话（P2-3），认不出的兜底「翻译数据」
+    // 0.24 终审（修7）：这是持续性问题（磁盘满 / 目录只读），修好前一直存在。
+    // 裸 notify + type:error 会按类型兜底 10 秒就自己消失 —— 用户根本没机会看到；
+    // 而 3113 修好时还会 clearAnomaly 去撤一张早就没了的卡。必须挂「知道了」永久留。
+    // 0.24 反审（修9）：设置类写盘失败丢的是**配置**，不是译文 —— 「译文还在内存里，重启会丢」
+    // 放在「设置」上说不通（设置没存，译文照样好好躺在缓存里）。按 what 分两种话术；
+    // 分类照 PERSIST_WHAT_ZH 的实际键：该表里只有 settings save / settings save flush 是配置，
+    // 其余都是译文 / 名单 / 账本（后者最坏是重算一遍，说的仍是「内存里这份会丢」）。
+    const persistWhat = String(what == null ? '' : what);
+    const isCfgPersist = /^settings save/.test(persistWhat);
+    const persistNotice = {
+      id: 'modname-zh-persist', type: 'error',
+      title: isCfgPersist ? '设置没能存进配置文件' : '译文没能存到磁盘',
+      message: '已连续 ' + persistFailStreak + ' 次写入失败（最近：' + (PERSIST_WHAT_ZH[persistWhat] || '翻译数据') + '）。'
+        + (isCfgPersist
+          ? '这次改动没能写进配置文件，重启后会回到上一次保存的状态。'
+          : '译文还在内存里，重启会丢。')
+        + '请检查磁盘空间或目录权限。' };
+    notifySticky(persistNotice);
+  }
+  return false;
 }
 
 // 配置写盘防抖（0.16.5）：设置页输入框每敲一个字符都会调 save()，以前每个字符写一次
@@ -2980,6 +3217,15 @@ function scheduleNoticeFlush() {
   if (noticeRetry >= 6) {
     log('warn', 'notify dropped after retries', { id: (pendingNotice && pendingNotice.id) || '' });
     pendingNotice = null;
+    // 0.24 反审（修1）：通知被丢弃 = 闸门卡也没送到，记账一并放弃（不然这个 code
+    // 会永久悬挂，之后任何无关通知补发成功都会把它 markGate 掉）。下次重来。
+    // 补修 A3：dialogOnce 分支过去无条件写 preGateNotified，6 次补发全败后这里只清了
+    // gatePendingCode，按 code 的会话账还留着 → 自动路径被挡、整会话零提示。一并清掉。
+    if (typeof gatePendingCode === 'string' && gatePendingCode
+      && typeof preGateNotified !== 'undefined' && preGateNotified) {
+      delete preGateNotified[gatePendingCode];
+    }
+    gatePendingCode = '';
     noticeRetry = 0;
     return;
   }
@@ -2992,28 +3238,191 @@ function scheduleNoticeFlush() {
     if (noticeFlushTimer && noticeFlushTimer.unref) noticeFlushTimer.unref();
   } catch (e) { /* 定时器都起不来就算了，保持原行为 */ }
 }
+// ─── 自产通知副本（F-023-59，按用户 2026-12-10 05:26 定的方案重做）──────────────
+// 问题：我们发给宿主的通知会被宿主渲染进页面，DOM 采集层下一轮扫描把它当正文采走
+// （日志 20:26:52：noop sample="连接正常（模型：deepseek-flash）…"）。
+// 前两次修都靠猜宿主的容器（aria-live / notifications-popover），都没命中，已废弃。
+//
+// ● 上一版（F-023-58）做错的地方：把发过的文案**攒成一张 200 条的表**、还带 7 天有效期。
+//   用户 05:26 直接否掉：通知文案本来就是固定的那几十句，攒历史没有任何识别价值，
+//   「攒得越多越准」更是错的 —— 这张表只该跟「此刻挂在页面上的通知」一样大。
+// ● 现在只有一条规则：**副本跟通知同生共死**。
+//   发通知的那一瞬间 → 副本落一条 {id, t, until}；
+//   通知消失（displayMS 到期 / 我们主动撤卡）→ 副本里那条立刻删；
+//   加载时把 until 已过的一律扔掉。
+//   于是条数天然等于「此刻还挂着几条通知」（通常 0~2 条），不需要人工上限。
+//
+// ● 判据只有一条：**归一化后完全相等**才算我们自己的；不相等 = 新文本 = 照常送翻。
+//   上一版那两条「包含」「前缀」宽松判据属于我自作主张，本轮按「必须完全正确」删掉。
+//   唯一不能省的是归一化：真机 hexdump 证明宿主渲染通知正文时在**每个汉字之间插 U+200B**
+//   （`正\u200b在\u200b连\u200b模\u200b型\u200b`），还把 `\n` 压成空格 ——
+//   不剔掉这些**宿主自己加的字符**，逐字节比对永远不成立，一条都拦不住。
+const SELF_NOTICE_STICKY_MS = 24 * 3600 * 1000;   // 永久卡的兜底寿命（用户点「知道了」我们收不到回调）
+const selfItems = [];                              // [{id, t, until}]，条数天然等于「此刻挂着的通知数」
+let selfLoaded = false;
+/** 指纹归一化：零宽字符与**所有空白**一律去掉。
+ *  ① 零宽必须去，这不是可选项 —— 2026-12-10 真机 hexdump 实证：宿主把通知正文渲染进
+ *     `<span>` 时会在**每个汉字之间插一个 U+200B**（`正\u200b在\u200b连\u200b模\u200b型\u200b`，
+ *     来源应是宿主的断行处理）。JS 的 `/\s/` 不匹配 U+200B，只折叠空白的话这条永远比对不上；
+ *     这次能拦住「正在连模型」正是靠这一步。
+ *  ② 空白也整体去掉而不是折叠成一个空格：宿主把铃铛 message 当行内渲染，`\n` 会被压成空格，
+ *     于是 `…），\n  2 条…` 变成 `…）， 2 条…` —— 折叠策略下这条就与原登记不等（实测漏网形态）。
+ *  指纹只用来判「是不是同一句」，不要求保留词边界，整体去空白最简单也最稳。 */
+function selfNorm(s) {
+  return String(s == null ? '' : s)
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    .replace(/\s+/g, '');
+}
+/** 丢掉已过期的条目（通知早就没了；留着只会把同文案的页面文本误判成「自己的」） */
+function pruneSelfItems(now) {
+  const n = Number(now) || Date.now();
+  let dropped = 0;
+  for (let i = selfItems.length - 1; i >= 0; i--) {
+    const it = selfItems[i];
+    if (!it || !it.t || (it.until > 0 && it.until <= n)) { selfItems.splice(i, 1); dropped++; }
+  }
+  return dropped;
+}
+/** 副本落盘：**同步写**。文件只有几 KB，但必须在「发通知的同一瞬间」就落到盘上 ——
+ *  异步/节流会留一个窗口，正好在热重载时丢掉。写失败只记日志，内存里那份照常生效。 */
+function selfFileSave() {
+  try {
+    pruneSelfItems(Date.now());
+    // init 阶段 DATA_DIR 还等于扩展目录（main() 里才切到 userData）：
+    // 这时候别往扩展目录写运行数据 —— 升级时整个目录会被覆盖，写进去就是垃圾。
+    // typeof 防御：抽取式测试在 vm 沙箱里跑这段，那两个模块级变量不存在。
+    if (typeof DATA_DIR !== 'undefined' && DATA_DIR === EXT_DIR) return;
+    saveJson(SELF_NOTICE_PATH, {
+      _ver: 2,
+      items: selfItems.map((it) => ({ id: it.id, t: it.t, until: it.until })),
+    }, 'self notices');
+  } catch (e) { log('warn', 'self notices save fail', String(e)); }
+}
+function selfFileLoad() {
+  try {
+    const raw = readJson(SELF_NOTICE_PATH, null);
+    if (!raw || !Array.isArray(raw.items)) return;
+    for (const it of raw.items) {
+      const t = selfNorm(it && it.t);
+      if (!t || t.length < 4) continue;
+      selfItems.push({ id: String((it && it.id) || ''), t: t, until: Number(it && it.until) || 0 });
+    }
+    const dropped = pruneSelfItems(Date.now());
+    if (selfItems.length) log('info', 'self notices loaded', { n: selfItems.length, dropped });
+    if (dropped) selfFileSave();   // 顺手把过期的清出文件，别让它一直躺在盘上
+  } catch (e) { log('warn', 'self notices load fail', String(e)); }
+}
+/** 懒加载：DATA_DIR 在 main() 里才切到 userData，模块顶层读会读错目录。 */
+function ensureSelfLoaded() {
+  if (selfLoaded) return;
+  selfLoaded = true;
+  selfFileLoad();
+}
+/** 发通知的那一瞬间调这里：副本落一条（同 id 同文案只续期，不重复堆） */
+function rememberSelfNotice(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  ensureSelfLoaded();
+  const id = String(payload.id || '');
+  const ms = Number(payload.displayMS) || 0;
+  // displayMS 类：宿主到点自己删，副本多留 8 秒余量；永久卡：给兜底寿命（用户点「知道了」我们收不到回调）
+  const until = Date.now() + (ms > 0 ? ms + 8000 : SELF_NOTICE_STICKY_MS);
+  for (const f of ['title', 'message']) {
+    const raw = payload[f];
+    if (typeof raw !== 'string') continue;
+    const t = selfNorm(raw).slice(0, 500);
+    if (!t || t.length < 4) continue;
+    const old = selfItems.find((it) => it.t === t && it.id === id);
+    if (old) old.until = until;
+    else selfItems.push({ id: id, t: t, until: until });
+  }
+  pruneSelfItems(Date.now());
+  selfFileSave();
+  return payload;
+}
+/** 我们自己撤掉一张卡（clearAnomaly）时，副本里对应那条立刻删 —— 不等过期 */
+function forgetSelfNotice(id) {
+  if (!id) return;
+  ensureSelfLoaded();
+  const before = selfItems.length;
+  for (let i = selfItems.length - 1; i >= 0; i--) {
+    if (selfItems[i].id === String(id)) selfItems.splice(i, 1);
+  }
+  if (selfItems.length !== before) selfFileSave();
+}
+/** DOM 层回调：这段文字是不是我们自己发的通知。
+ *  判据只有一条：**归一化后完全相等**。不相等就是新文本，照常送翻。
+ *  没有「包含」「前缀」那类宽松匹配 —— 按用户 05:26 的要求「完全正确才算」。
+ *  条数天然只有几条（等于此刻挂着的通知数），不需要长度区间剪枝。 */
+function isSelfText(s) {
+  ensureSelfLoaded();
+  const t = selfNorm(s);
+  if (!t || t.length < 4 || t.length > 500) return false;
+  const now = Date.now();
+  for (let i = 0; i < selfItems.length; i++) {
+    const it = selfItems[i];
+    // 过期的当场跳过：条目还在数组里（等下次发通知时一并清），但已经不算数了
+    if (it.until > 0 && it.until <= now) continue;
+    if (it.t === t) return true;
+  }
+  return false;
+}
+
+/** 发一条通知。返回 true = 这一条真发出去了；false = 进了等待补发队列
+ *  （init 阶段被拒 / sendNotification 抛错），6 次重发都失败就丢弃。
+ *  0.24 终审（修4）：返回值是「已交代」标记的唯一凭据 —— 调用方不许在没拿到 true 时落盘。 */
 function notify(payload) {
+  // 发出去的同一瞬间在本地落一份副本（F-023-59）：这份副本就是「这段字是我们自己说的」的唯一凭据
+  rememberSelfNotice(payload);
   try { contextRef.api.sendNotification(payload); }
   catch (e) {
     const msg = String(e);
-    if (/uses api in init/i.test(msg)) { pendingNotice = payload; log('info', 'notify deferred (init phase)'); return; }
+    if (/uses api in init/i.test(msg)) { pendingNotice = payload; log('info', 'notify deferred (init phase)'); return false; }
     pendingNotice = payload;
     log('warn', 'notify fail (queued)', msg);
     scheduleNoticeFlush();
+    return false;
   }
+  return true;
 }
+/** 补发排队中的通知。返回 true = 这一条真发出去了（调用方可以据此落「已提示」标记）。 */
 function flushPendingNotice() {
-  if (!pendingNotice) return;
+  if (!pendingNotice) return false;
   const p = pendingNotice;
   pendingNotice = null;
   try {
     contextRef.api.sendNotification(p);
+    // 补发也是「刚发出去」：副本的存活时间要从这一刻重算（原来那条的 until 可能已经过了）
+    rememberSelfNotice(p);
     noticeRetry = 0;
     log('info', 'deferred notify sent');
+    // 0.24 终审（修4）：闸门卡排队等补发的，就是在这里才算「真发出去了」——
+    // 此刻才落「已交代」。提前落盘的话，6 次重发全败 = 通知被丢 + 记录已写 = 永久静默。
+    // 0.24 反审（修1）：补发的必须真是**闸门卡**才算「已交代」。pendingNotice 是单槽，
+    // 闸门卡入队后只要再来一条进度/结果通知也失败，槽里就换成后者；这条补发成功时
+    // 发出去的是那条通知，若还照写 markGate，用户从没见过闸门卡、记录却已写 =
+    // 该配置该类错误永久静默。被挤掉的 code 直接丢掉 —— 下次 gateState 仍判 fresh，会重新发。
+    if (gatePendingCode) {
+      const c = gatePendingCode;
+      gatePendingCode = '';
+      if (p && p.id === 'modname-zh-gate') {
+        markGate(c);
+        // 补修 A3（dialogOnce）：入队时故意不记账（发出去才算数），这里真发出去了要补上。
+        // 少了这一步，自动重建发过一次后本会话后续闸门判断仍按 fresh 再来一条。
+        // typeof 守卫：抽取式沙箱可能没注入这两个模块级变量。
+        if (typeof preGateNotified !== 'undefined' && preGateNotified) {
+          preGateNotified[c] = 1;
+          if (typeof cfgFingerprint === 'function' && typeof preGateNotifiedFp !== 'undefined') {
+            preGateNotifiedFp = cfgFingerprint();
+          }
+        }
+      }
+    }
+    return true;
   } catch (e) {
     pendingNotice = p;
     log('warn', 'deferred notify fail', String(e));
     scheduleNoticeFlush();
+    return false;
   }
 }
 
@@ -3043,13 +3452,54 @@ function resultMS(manual) { return manual ? 10000 : 6000; }
 
 // 异常卡片是「永久」的，所以必须有人负责撤：否则问题修好后，那张红卡还挂在铃铛里，
 // 让用户去点一个已经不存在的故障。策略只有一条——后面成功了就把前面的撤掉。
-const ANOMALY_IDS = ['modname-zh-gate', 'modname-zh-allfail', 'modname-zh-partial', 'modname-zh-crash'];
+const ANOMALY_IDS = ['modname-zh-gate', 'modname-zh-allfail', 'modname-zh-partial', 'modname-zh-crash', 'modname-zh-modeldown'];
+
+// ─── 「自动翻译悄悄停了」的看门狗（F-023-48d）──────────────────────────
+// DOM 层连续两轮 0 成功会判 modelDown 并暂停重试 —— 但它只写日志，不发通知。
+// 用户在浏览页根本看不到：英文一直不翻，没有任何提示（他自己也不会去设置页看队列面板）。
+// 用户 2026-12-09 22:37 问的正是这件事：「他什么都不点，然后它就自动去触发翻译，
+// 结果访问失效这些又怎么弹呢？」→ 答：铃铛一张卡，不打断；接口恢复了自己撤掉。
+// 为什么用轮询而不是在 DOM 层加回调：DOM 层是独立模块，它的通知出口只有日志，
+// 为一条通知改它的接口不划算；`liveStatus.modelDown` 本来就是给上层看的公共状态。
+let modelDownNotified = false;
+let modelDownTimer = null;
+function watchModelDown() {
+  const down = !!(liveStatus && liveStatus.modelDown);
+  if (down && !modelDownNotified) {
+    modelDownNotified = true;
+    // 原因尽量用真实预检结论（有就带，没有就说通用那句）
+    let why = '';
+    try {
+      const d = (lastPreflight && lastPreflight.ok === false) ? describePreflight(lastPreflight) : null;
+      if (d && d.short) why = d.short + '。';
+    } catch (e) { /* 文案拿不到就不带原因，不影响提示 */ }
+    notifySticky({
+      id: 'modname-zh-modeldown', type: 'error',
+      title: '自动翻译已暂停：模型连续没响应',
+      message: '页面上的英文暂时不翻了，等接口恢复后自动接着翻。' + (why ? '原因：' + why : '')
+        + '要去设置页「模组名汉化」点「测试连接」可以立刻重试。',
+    });
+    log('warn', 'model down notice pushed', { why });
+  } else if (!down && modelDownNotified) {
+    // 恢复了就把卡撤掉 —— 永久卡的定义是「还没解决的问题」，问题没了不能还挂着
+    modelDownNotified = false;
+    clearAnomaly(['modname-zh-modeldown']);
+    log('info', 'model down notice cleared');
+  }
+}
+function startModelDownWatch() {
+  if (modelDownTimer) return;
+  modelDownTimer = setInterval(watchModelDown, 20000);
+  // 不 unref：扩展活着的时候这个定时器就该在；它只读一个布尔，开销可忽略
+}
 /** @param ids 不给就撤全部异常卡片；探活通过时只撤闸门那条 */
 function clearAnomaly(ids) {
   const api = contextRef && contextRef.api;
   if (!api || typeof api.dismissNotification !== 'function') return;
   for (const id of (ids || ANOMALY_IDS)) {
     try { api.dismissNotification(id); } catch (e) { log('warn', 'clear anomaly fail', id + ' ' + String(e)); }
+    // 卡撤了，副本里那条也立刻删（F-023-59）：留着它会让同一句文案的页面文本被永久跳过
+    forgetSelfNotice(id);
   }
 }
 /** 异常卡片互斥：同一时刻只留最近的一条。否则「先全失败、后来部分成功」，那张「全部失败」还挂着。 */
@@ -3072,6 +3522,84 @@ function preHost(base) {
   try { return new URL(base).host || String(base || ''); } catch (e) { return String(base || ''); }
 }
 
+/**
+ * 解析一个域名，成功返回 true。超时按失败算（不阻塞调用方太久）。
+ */
+function dnsResolves(host, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(v);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    try {
+      dnsMod.lookup(host, (err) => finish(!err));
+    } catch (e) { finish(false); }
+  });
+}
+
+/**
+ * 本机现在到底能不能上外网 —— 解析一个**中立**域名，不是目标地址。
+ * 这是 2026-12-09 用户实测逼出来的：只判断网卡不够。
+ *   「没网」那天他看到的仍是「地址解析不了」，因为 Windows 上还挂着虚拟网卡 / VPN 网卡，
+ *   WiFi 也可能连着但路由器断了 —— 网卡有 IP ≠ 能上网。所以网卡判断只能做快速排除，
+ *   真要下「没网」的结论，必须实际解析一次跟目标无关的域名：
+ *   中立域名也解析不了 → 是整机没网；能解析、只有目标失败 → 是目标地址的问题。
+ */
+async function netReachable() {
+  return dnsResolves('www.baidu.com', 1500);
+}
+
+/**
+ * 本机有没有「可用」的网络连接（F-023-46f，用户 2026-12-09 要求）。
+ * 只判断网卡层：存在非回环、非链路本地、且带 IPv4/IPv6 地址的接口。
+ *
+ * 为什么不用 ping：多发一次请求、慢，而且判断不了代理场景 —— Vortex 自己的代理设置
+ * 决定请求走不走代理，ping 通不代表模型地址通。网卡层是零成本判断。
+ * 方向性很重要：这个函数只能证明「明确没有连接」，**不能**证明「网络正常」。
+ * 所以它只用来提前拦下注定失败的请求（省掉 8 秒超时 + 避免把「没网」误报成「模型没启动」），
+ * 有网卡时一律继续走真实连接，不据此下任何结论。
+ */
+function hasActiveNic() {
+  let ifs;
+  try { ifs = os.networkInterfaces() || {}; } catch (e) { return true; }  // 读不到＝未知，宁可继续试
+  for (const name of Object.keys(ifs)) {
+    for (const a of (ifs[name] || [])) {
+      if (!a || a.internal) continue;
+      const v4 = a.family === 'IPv4' || a.family === 4;
+      const v6 = a.family === 'IPv6' || a.family === 6;
+      if (!v4 && !v6) continue;
+      const ip = String(a.address || '');
+      if (!ip || ip === '0.0.0.0' || ip === '::') continue;
+      if (v6 && /^fe80:/i.test(ip)) continue;   // 链路本地地址不算「连上网」
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 这个地址是不是「本机/局域网」。
+ * 用途：本地模型连不上时不要提「网络」—— 127.0.0.1 通不通和本机有没有外网毫无关系，
+ * 提了只会让用户去查一个不相干的东西（2026-12-09 用户问「你有没有检测网络」时一起改的）。
+ * 只做地址形态判断，**不主动探测外网**：那要多发一次请求、会慢、也判断不了代理场景。
+ */
+function isLocalAddr(host) {
+  const h = String(host || '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || h === '::') return true;
+  if (h === '127.0.0.1' || /^127\./.test(h)) return true;
+  if (/^10\./.test(h)) return true;                              // 10.0.0.0/8
+  if (/^192\.168\./.test(h)) return true;                        // 192.168.0.0/16
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;         // 172.16.0.0/12
+  if (/\.local$/.test(h)) return true;                           // mDNS 局域网名
+  return false;
+}
+
 /** 一次轻量探活。@param force 跳过缓存（用户主动点按钮时用，要看到当下的真结果） */
 async function modelPreflight(force) {
   const p = (cfg && cfg.provider) || {};
@@ -3080,6 +3608,16 @@ async function modelPreflight(force) {
   const model = String(p.model || '').trim();
   // 有地址没模型名：请求照样发不出去，而且这种错不必再打一次网络
   if (!model) return { ok: false, code: 'nomodel', blocking: true, base };
+  // 公网地址 + 本机确实没有可用网络连接 → 直接判离线，不再去连。
+  // 为什么先判这个（F-023-46f）：
+  //   ① 省掉一次 8 秒超时（用户感受到的是「卡了很久然后报个错」）；
+  //   ② 不这么做的话，「没网」会被下面的错误分类拆成 timeout / refused / dns / neterr
+  //      四种说法，用户按「模型没启动」去查，查半天查不到点上；
+  //   ③ 本地模型不受影响：127.0.0.1 本来就不需要外网，所以要先过 isLocalAddr。
+  // 网卡有地址时**不在这里下结论**，继续走真实连接（有网卡 ≠ 能上外网）。
+  if (!isLocalAddr(preHost(base)) && !hasActiveNic()) {
+    return { ok: false, code: 'offline', blocking: true, base };
+  }
   const now = Date.now();
   if (!force && preflightCache.res) {
     const ttl = preflightCache.res.ok ? 60000 : 10000;
@@ -3088,8 +3626,171 @@ async function modelPreflight(force) {
   let res;
   try { res = await probeOnce(base, model, p.apiKey || ''); }
   catch (e) { res = { ok: false, code: 'neterr', blocking: true, base, model, detail: String(e).slice(0, 120) }; }
+  // 连不上之后再做一次归因：是「整机没网」还是「目标地址有问题」。
+  // 只看错误码会误判 —— 断网时 probeOnce 抛的就是 ENOTFOUND，和「域名填错」长得一模一样，
+  // 用户于是去查拼写（2026-12-09 真机：无网时弹的正是「地址解析不了」）。
+  // 判据：目标失败 + 本机也解析不了中立域名 → 整机没网。
+  if (!res.ok && !isLocalAddr(preHost(base))) {
+    const c = String(res.code || '');
+    if (c === 'dns' || c === 'timeout' || c === 'neterr' || c === 'refused') {
+      if (!(await netReachable())) {
+        log('info', 'preflight offline', { code: c, base });
+        res = { ok: false, code: 'offline', blocking: true, base };
+      }
+    }
+  }
   preflightCache = { at: now, res };
   return res;
+}
+
+// ── 批超时的探活 + 整批重发（F-023-52，2026-12-10 用户拍的流程）──
+// 流程（用户原话）：「180 秒之后，至少那一批超时之后，然后在第二次送翻之前，
+// 先用那个连接测试，先向模型发送一个测试链接，看看能不能正常返回。然后如果返回正常的话，
+// 然后再继续送翻。然后根据测试链接的返回效果，然后再弹窗」。
+//   · 只有「整批零返回」走这里；「回来了但条数不对」是部分返回，core 那边逐条补发，不探活不通知。
+//   · 探活每轮只做一次，后面批次再超时复用同一结论 —— 否则每批都探，等待直接翻几倍。
+//   · 重发上限 2 次（首批 1 次 + 重发 2 次 = 每批最多 3 次请求）；只计本次应用打开的这一轮，不落盘。
+//   · 探活判「通」只看「有没有返回非空内容」，不校验译文对错 —— 探活不是质量检查。
+const RETRY_MAX = 2;
+let retryUsed = 0;
+let probePromise = null;
+// 探活结论的存活时间（毫秒）：一分钟内复用，超过就重探。
+// 起因：probePromise 原先永久缓存 —— 一轮翻几百条、跑十几分钟，中途服务恢复了
+// 也一直用那份旧的失败结论；反过来服务挂了也一直用旧的「活着」。
+// probeModelAlive 内部无探活缓存（modelPreflight 传 force=true 绕过 preflightCache，
+// llmTranslate 的 probeContext 只缓存上下文窗口数字、不缓存探活结论），
+// 所以 TTL 加在这一层就是唯一缓存层，不存在「只改外层白改」。
+let probeAt = 0;
+const PROBE_TTL_MS = 60 * 1000;
+
+function resetNetRetryRound() { retryUsed = 0; probePromise = null; }
+// 注：这里**不**重置 probeAt —— probePromise 一置 null，TTL 分支的 !probePromise
+// 必然命中、立即重探并刷新 probeAt，旧的 probeAt 没有任何读取路径（读它的前提是
+// probePromise 非空）。测试 f02352:203 钉死了本函数源码形态，故不在体内加赋值。
+
+/** 探活两段：/models（8 秒）+ 一条极短翻译（30 秒）。两段都过才算「服务活着」。
+ *  返回里带 code —— 上层要用它决定「这条要不要再发一条铃铛」：
+ *  没网/域名/连接被拒这类**配置与网络层**的失败，设置页的中间窗已经讲过，
+ *  再补一条铃铛就是同一件事说两遍（而且两边的措辞还不一样，用户更懵）。 */
+async function probeModelAlive() {
+  const pre = await modelPreflight(true);
+  if (!pre || !pre.ok) {
+    const d = describePreflight(pre);
+    return { ok: false, code: String((pre && pre.code) || ''), why: (d && (d.short || d.title)) || '接口不通' };
+  }
+  try {
+    const one = await core.llmTranslate(cfg, ['ok'], 'mod', undefined, { timeoutMs: 30000 });
+    const txt = one && one[0] != null ? String(one[0]).trim() : '';
+    if (!txt) return { ok: false, code: 'empty', why: '模型返回了空内容' };
+    return { ok: true, code: 'ok' };
+  } catch (e) {
+    const m = String((e && e.message) || e).slice(0, 80);
+    // A4（429 归因分裂）：以前这里只认 /timeout/i，其余一律归 neterr →
+    // 同一条 HTTP 429 在批量链被说成「模型没响应，已暂停」，而设置页 test() 对同一条
+    // 429 说「限流」，两个通道结论打架。归因判据复用现有单点 core.apiErrHint：
+    // 它对 429 说「请求太频繁被限流」、5xx 说「服务端出错」，与 test() 同源，
+    // 不再写第三份 /HTTP (429|5\d\d)/ 正则。timeout 仍保留自己的专门文案。
+    if (/timeout/i.test(m)) return { ok: false, code: 'timeout', why: '探活请求 30 秒也没返回' };
+    const hint = core.apiErrHint(m);
+    if (hint) {
+      // 补修 A4：提示语与卡标题必须同一个结论。hint 来自 apiErrHint（与 test() 同源），
+      // 标题也只按这句结论派生，不再让批量链把 429/5xx 写成「模型没响应」。
+      const why = String(hint).replace(/^[；;]\s*/, '');
+      const title = /限流/.test(why) ? '限流了，已暂停'
+        : (/服务端/.test(why) ? '服务端出错，已暂停' : '模型没响应，已暂停');
+      return { ok: false, code: 'http', why, title };
+    }
+    return { ok: false, code: 'neterr', why: m };
+  }
+}
+
+/** 失败描述按**真实错误**说，不许硬写秒数。
+ *  2026-12-09 20:28:44 的日志是 `err: "getaddrinfo ENOTFOUND api.deepseek.com"`（断网，
+ *  0.3 秒就失败），铃铛却写「1 条等了 180 秒没返回」—— 用户在真机上直接问
+ *  「其实根本都没等，怎么什么等了 180 秒」。只有真超时才配说 180 秒。 */
+function netFailPhrase(err, count) {
+  const m = String(err || '');
+  const n = Math.max(1, Number(count) || 1);
+  if (/timeout|ETIMEDOUT/i.test(m)) return n + ' 条等到 180 秒仍没返回';
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(m)) return n + ' 条发不出去（域名解析不了）';
+  if (/ECONNREFUSED/i.test(m)) return n + ' 条发不出去（连接被拒绝）';
+  if (/ECONNRESET|socket hang up|EPIPE/i.test(m)) return n + ' 条连接被断开';
+  return n + ' 条请求失败';
+}
+
+/** 一条网络类铃铛（固定 id：同一现象只留一张，不叠卡片）。文案禁止 \n（行内渲染会压平）。 */
+function pushNetNotice(type, title, message) {
+  try {
+    const api = contextRef && contextRef.api;
+    if (api && typeof api.dismissNotification === 'function') api.dismissNotification('modname-zh-net');
+  } catch (e) { /* 撤不掉就叠着，不影响翻译 */ }
+  notifySticky({ id: 'modname-zh-net', type, title, message });
+}
+
+/** 注入给 core 的守卫：core 只问「往哪走」，探活/文案/次数全在这里。 */
+async function batchNetGuard(info) {
+  const n = Math.max(1, Number(info && info.count) || 1);
+  const err = info && info.err;
+  const phrase = netFailPhrase(err, n);
+  if (retryUsed >= RETRY_MAX) {
+    pushNetNotice('warning', '翻译没完成，下轮再试',
+      phrase + '，已经重发 ' + retryUsed + ' 次仍没成功，已记为失败。下次启动或点「立即翻译」会再试。');
+    return 'stop';
+  }
+  // TTL：探活结论一分钟内复用，超过（或本轮还没探过）就重探。
+  // typeof 防御：translateBatch / translateConcurrently 的抽取式测试与 f02352 的
+  // 沙箱会把 batchNetGuard 单独抽出来跑，模块级的 probeAt / PROBE_TTL_MS 不在
+  // 作用域里 —— 判存在再读，抽出来跑不抛 ReferenceError；沙箱里按「新鲜」处理，
+  // 行为与旧版一致（探一次、后面复用同一结论）。
+  const ttl = (typeof PROBE_TTL_MS === 'number') ? PROBE_TTL_MS : 60000;
+  const at = (typeof probeAt === 'number') ? probeAt : Date.now();
+  if (!probePromise || Date.now() - at > ttl) {
+    probePromise = probeModelAlive();
+    probeAt = Date.now();
+  }
+  const alive = await probePromise;
+  if (!alive.ok) {
+    // 配置/网络层的失败**不在这里再发一条** —— 设置页三个按钮已经用中间窗讲过，
+    // 自动路径另有 watchModelDown 看门狗。两条通道各说一遍同一件事，措辞还不同，
+    // 用户看到的就是「中间窗说没网、铃铛说模型没响应，到底哪个对」。
+    // 这里只补「前置是通的、翻到一半才挂」的那种（超时 / 服务假死 / 空响应），
+    // 因为那一类没有任何别的通道会告诉用户。
+    const QUIET = { offline: 1, dns: 1, refused: 1, noprovider: 1, nomodel: 1, auth: 1 };
+    if (QUIET[String(alive.code || '')]) return 'stop';
+    // code='http' 的标题由探活按 apiErrHint 的结论给出（429 限流 / 5xx 服务端出错），
+    // 与 test() 同一句话；timeout/neterr 等旧路径没带 title，仍用原标题，重发行为不变。
+    const errTitle = alive.title || '模型没响应，已暂停';
+    pushNetNotice('error', errTitle,
+      phrase + '；探活也没通（' + alive.why + '）。先点「测试连接」查服务，好了再点「立即翻译」。');
+    return 'stop';
+  }
+  retryUsed++;
+  const head = /timeout|ETIMEDOUT/i.test(String(err || '')) ? '翻译超时，正在重发' : '翻译中断，正在重发';
+  pushNetNotice('warning', head,
+    phrase + '；探活正常，已整批重发（第 ' + retryUsed + '/' + RETRY_MAX + ' 次）。');
+  return 'retry';
+}
+
+core.setBatchNetGuard(batchNetGuard);
+
+/** 401/403 的返回体 → 到底是哪一种。判不出返回 ''（＝服务商没给原因，不许猜）。
+ *
+ *  顺序有讲究：先排除「上游无渠道」「额度」，再看「地区」「权限」，最后才落到「密钥无效」——
+ *  中转站的 "no available channel" 里也可能带 key 字样，先判 key 就会把「渠道没开」
+ *  说成「你的密钥错了」，用户照这个去换 key 是白折腾。
+ *
+ *  0.24 终审（修3）：具体判据只有一份，定义在 core.authKindOf（translate-core 抛 401/403 错误
+ *  时也用它）。这里只转发 —— 两处各写一套正则，就会再次出现「测试连接说没渠道、真翻说密钥错」。
+ */
+function classifyAuthBody(body) { return core.authKindOf(body); }
+
+/** 把服务商原话压成一行证据：去密钥、压空白、截 120 字。
+ *  脱敏优先于可读 —— 返回体里有时会把 key 的前缀回显出来，不能原样抄进弹窗。 */
+function sanitizeAuthEvidence(raw) {
+  let t = String(raw || '').replace(/\s+/g, ' ').trim();
+  t = t.replace(/sk-[A-Za-z0-9_\-]{6,}/g, 'sk-***');
+  t = t.replace(/[A-Za-z0-9_\-]{32,}/g, '***');
+  return t.slice(0, 120);
 }
 
 async function probeOnce(base, model, key) {
@@ -3106,7 +3807,18 @@ async function probeOnce(base, model, key) {
     if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return { ok: false, code: 'dns', blocking: true, base, model };
     return { ok: false, code: 'neterr', blocking: true, base, model, detail: msg.slice(0, 120) };
   }
-  if (r.status === 401 || r.status === 403) return { ok: false, code: 'auth', blocking: true, base, model, status: r.status };
+  if (r.status === 401 || r.status === 403) {
+    // F-023-53（2026-12-10 04:14 用户：「按关键词分吧，我们能读得出来就告诉用户，读不出来就读不出来」）：
+    // 401/403 **不等于**「密钥被拒」——OpenAI 兼容只是约定，各家用法不同：
+    //   401 多半是密钥无效/没填；403 常见是地区限制、模型未开通、账号风控；
+    //   中转站还会用 401 + "no available channel" 表示**上游没渠道**（key 本身没问题）；
+    //   余额/额度用完在部分服务商也是 401/403 + "insufficient_quota"。
+    // 旧实现把 r.body 直接扔了，只剩状态码 → 只能猜，用户照「换 key」去查，方向就错了。
+    // 现在把服务商原话带出来：判得出就判，判不出就照实说「服务商没给原因」，绝不替它编。
+    const b = String(r.body || '');
+    return { ok: false, code: 'auth', blocking: true, base, model, status: r.status,
+      authKind: classifyAuthBody(b), detail: b.slice(0, 240) };
+  }
   if (r.status >= 400) {
     // /models 不是所有 OpenAI 兼容端点都实现（404/405 很常见），5xx 是服务端自己的事。
     // 这两类不能拦：拦了就是「端点不提供模型列表」的用户永远翻不了。
@@ -3135,41 +3847,139 @@ function describePreflight(res) {
         // 正文走弹窗的 text 字段（纯文本，\n 换行）—— 不是 bbcode。
         // 以前这里写 HTML 的 <br/>：bbcode 字段会不会把标签渲染成换行，取决于宿主版本，
         // 万一不认就是一屏字面 "<br/>"，用户看不懂还以为是扩展坏了。
-        text: '界面汉化不需要模型，已经生效；模组名、合集名、更新日志要调用一个翻译模型才能翻。'
+        text: '界面汉化不需要模型，已经生效；但下面这些都要调用一个翻译模型才能翻：'
+          + '\n模组名、合集名、更新日志、模组描述（浏览页里那些英文介绍）。'
           + '\n\n怎么修：设置 → 模组名汉化 → 翻译接口，填「接口地址」和「模型名」，再点「测试连接」。'
           + '\n本地 LM Studio 一般是 http://127.0.0.1:1234/v1'
           + '\n本地 Ollama 一般是 http://127.0.0.1:11434/v1'
           + '\n云端填服务商给的 …/v1 地址，密钥填进 API Key'
-          + '\n\n只想让界面是中文、不打算翻模组名？忽略这条就行 —— 界面汉化不用模型，已经生效。',
+          + '\n\n只想让界面是中文、不打算翻这些内容？那就不用管这条 —— 界面汉化已经生效。',
+        // 上面这行「浏览页里那些英文介绍」是 2026-12-09 补的：用户当时正是看到
+        // 界面词变中文了、模组描述还是英文，却不知道这是模型没连上，而不是扩展坏了。
       };
     case 'nomodel':
       return s('还差一个模型名', '填了接口地址，但模型名是空的',
         '接口地址已填：' + base + '\n但「模型名」空着，请求发不出去。'
         + '\n\n怎么修：同一页填「模型名」。本地常见 hy-mt2-7b、qwen2.5-7b-instruct；云端照服务商文档填。'
-        + '\n不知道填什么，先点「测试连接」，接口支持的话它会把能用的模型名列出来。', 'info');
-    case 'refused':
-      return s('连不上模型服务', '连不上 ' + host,
-        '地址 ' + base + ' 直接拒绝了连接 —— 服务没启动，或者端口不对。'
-        + '\n\n本地模型：LM Studio 要开 Developer → Start Server；Ollama 要让 ollama serve 跑着。'
-        + '\n云端：确认地址末尾是 /v1，斜杠别多也别少。改完点「测试连接」。');
-    case 'timeout':
-      return s('模型服务没有响应', host + ' 8 秒内没响应',
-        '地址 ' + base + ' 8 秒内没有响应。'
-        + '\n\n本地大模型刚启动时第一轮加载要几十秒，等它加载完再点「测试连接」；'
-        + '\n一直不通就是端口或地址不对（也可能走了不通的代理）。');
+        + '\n不知道填什么，点「模型名」右边的「获取可用模型」—— 它连上网问一遍接口，'
+        + '把能用的名字列在下面，点一个就填进去了。'
+        + '\n（少数服务商不开放模型列表，那一步会告诉你「这个接口不给列表」，照它后台或文档填就行。）', 'info');
+    case 'offline':
+      // 触发条件（见 modelPreflight）：公网地址 + 连中立域名都解析不了。
+      // 不是「网卡没连」——WiFi 连着但路由器断网、VPN 断了、虚拟网卡还在，都算没网。
+      // 单独成一类而不是并进 dns：修法完全不同，这个要去恢复上网，不是去改地址拼写。
+      return s('当前没有网络连接', '本机现在上不了网',
+        '这台电脑现在上不了网（外网域名都解析不了）。\n'
+        + '地址 ' + base + ' 是公网接口，必须先能上网才连得上。\n\n'
+        + '· 确认 Wi-Fi / 网线不只是「连着」，而是真的能打开网页\n'
+        + '· 公司或校园网可能需要登录认证；代理 / VPN 断了也会这样\n'
+        + '· 恢复之后点「测试连接」\n\n'
+        + '用本地模型不受影响：地址填 127.0.0.1 加端口，不需要外网。');
+    case 'refused': {
+      // 文案纪律（2026-12-09 用户两次挑刺）：
+      // ① 说清「谁的」服务 —— 以前只写「服务没启动」，用户读成「你没启动扩展吗」；
+      // ② 不重复 —— 「连不上」和「拒绝了连接」是同一条信息的两头，说一遍就够；
+      // ③ 不辩解、不口语化 —— 写过「扩展本身没问题，只是去连你填的地址」，被用户否掉：
+      //    这句像在撇清责任，正规产品只陈述事实与修法；
+      // ④ 本地地址失败时**不许提网络** —— 127.0.0.1 不通和本机有没有外网毫无关系，
+      //    提了只会把用户引去查一个不相干的东西。云端地址才把网络/代理列为可能原因。
+      const local = isLocalAddr(host);
+      const cloudNote = local ? '' : '\n云端地址还要确认：本机能正常上网、代理没拦请求，'
+        + '地址以 /v1 结尾，域名和端口照服务商文档填。';
+      return s('翻译模型没在运行', (local ? '本机 ' : '') + host + ' 上没有程序在接',
+        '地址 ' + base + ' 上没有程序在响应（连接被拒绝）。\n\n'
+        + (local
+          ? '本机模型（最常见）：\n'
+            + '· LM Studio → 打开 Developer 页 → Start Server；端口要和地址里的一致（默认 1234）\n'
+            + '· Ollama → 终端里 ollama serve 要一直跑着（默认 11434）\n'
+            + '· 端口填错也会这样：地址里的端口必须和上面两处显示的一致'
+          : '这说明这个地址不可达。')
+        + cloudNote
+        + '\n\n改完点「测试连接」，通过之后再翻译。');
+    }
+    case 'timeout': {
+      // 同样按本地/公网分开：本地超时谈「网络/代理」是误导，云端超时才该提链路
+      const local = isLocalAddr(host);
+      // 不再写「8 秒内」：`req.setTimeout` 是 socket **空闲**超时，DNS 解析与 TCP 建连
+      // 阶段不受它约束（断网时实测能拖 20 多秒）。写死秒数等于向用户承诺一个我们
+      // 控制不了的时限 —— 2026-12-09 的铃铛就栽在这上面（说「等了 180 秒」实际 0.3 秒）。
+      return s('翻译模型没有响应', host + ' 没回应',
+        '地址 ' + base + ' 没有回应（已超过 8 秒；DNS 或建连阶段可能更久）。\n\n'
+        + (local
+          ? '· 端口或地址填错，请求发到了没人管的地方\n'
+            + '· 服务在跑但卡住了 —— 本地大模型刚启动时第一轮加载可能要几十秒\n\n'
+            + '等它加载完再点「测试连接」；一直这样就说明地址或端口不对。'
+          : '· 服务端响应慢或卡住了\n'
+            + '· 本机到该地址的网络链路有问题（代理、防火墙、DNS 污染都可能）\n\n'
+            + '稍后再点一次「测试连接」；持续超时一般是网络链路或代理设置。'));
+    }
     case 'dns':
       return s('地址解析不了', '解析不了 ' + host,
-        '域名 ' + host + ' 解析不了。'
-        + '\n\n检查地址有没有拼错、有没有多出来的空格；云端接口在断网或代理没开时也会这样。');
-    case 'auth':
-      return s('密钥被拒绝（HTTP ' + res.status + '）', '密钥被拒绝（HTTP ' + res.status + '）',
-        '接口 ' + host + ' 拒绝了这次请求的密钥。'
-        + '\n\n本地模型不需要密钥 —— 误填了就把 API Key 清空。'
-        + '\n云端核对三件事：密钥是否复制完整、是否过期、额度是否用完。');
+        '域名 ' + host + ' 解析不了，请求根本发不出去。\n\n'
+        + '· 检查有没有拼错、有没有多出来的空格\n'
+        + '· 断网或代理没开时也会这样\n\n'
+        + '本地模型不需要域名，填 127.0.0.1 加端口就行。');
+    case 'auth': {
+      // F-023-53：401/403 不再一律说「密钥被拒」。按返回体里的证据分五类；
+      // 读不出原因就照实说「服务商没给原因」，并给「怎么一次分清」的下一步 ——
+      // 不猜，是因为猜错方向（让他去换 key，实际是渠道没开）比不说更糟。
+      const st = res.status;
+      const raw = String(res.detail || '').trim();
+      const ev = raw ? sanitizeAuthEvidence(raw) : '';
+      const evLine = ev
+        ? '\n\n服务商原话：' + ev
+        : '\n\n服务商没在返回里说明原因（只有 HTTP ' + st + '）。';
+      const M = {
+        channel: {
+          title: '服务商上游没有可用渠道', short: '密钥可能没问题，是上游渠道不可用',
+          why: '这不是密钥错了，是服务商那边没有可用的上游渠道（中转站常见）。',
+          fix: '· 等一会儿再点「测试连接」\n· 换个模型名或换个服务商\n· 联系服务商确认该模型有没有开通',
+        },
+        quota: {
+          title: '额度或余额不足', short: '密钥可用，但额度用完了',
+          why: '密钥本身有效，是账户余额/额度不够。',
+          fix: '· 去服务商后台充值或确认额度\n· 换一个有额度的密钥',
+        },
+        region: {
+          title: '地区或区域受限', short: '密钥可能没问题，是地区不支持',
+          why: '服务商按地区限制了访问，与密钥对不对无关。',
+          fix: '· 确认该服务在你所在地区可用\n· 换一个支持该地区的服务商',
+        },
+        permission: {
+          title: '密钥没有这个权限', short: '密钥有效，但没开通这个模型',
+          why: '密钥能通过认证，但这个账号/密钥没有该模型的权限。',
+          fix: '· 在服务商后台开通该模型\n· 换一个有权限的密钥',
+        },
+        key: {
+          title: '密钥无效', short: '密钥无效或没填对',
+          why: '服务商明确说这次请求的密钥无效。',
+          fix: '· 云端：核对密钥是否复制完整、有没有多余空格、是不是过期了\n'
+            + '· 本地模型（LM Studio / Ollama）不需要密钥 —— 把 API Key 清空',
+        },
+      };
+      const m = M[String(res.authKind || '')] || {
+        title: '认证被拒（HTTP ' + st + '）',
+        short: '认证被拒（HTTP ' + st + '），服务商没给原因',
+        why: '服务商只回了 HTTP ' + st + '，没说明是密钥、额度还是权限问题。',
+        fix: '· 云端：先核对密钥有没有复制完整、是不是过期\n'
+          + '· 本地模型（LM Studio / Ollama）不需要密钥 —— 把 API Key 清空\n'
+          + '· 再看服务商后台的额度与模型权限\n'
+          + '· 实在查不出，换一个密钥试一次就能分清是哪一类',
+      };
+      // 0.24 反审（修3）：把「分类」和「这一类的修法原文」一起带出去。铃铛卡的短话早就
+      // 按 authKind 分了五类，修法却只有一句「核对密钥有没有复制完整」——于是出现
+      // 「密钥可能没问题，是上游渠道不可用。怎么修：核对密钥…」这种自相矛盾的卡。
+      // 带出去的就是上面那份 m.fix 本身（不另写一版），gateNoticeMsg 只做行内压缩。
+      const d = s(m.title, m.short,
+        '接口 ' + host + ' 拒绝了这次请求（HTTP ' + st + '）。\n\n' + m.why + evLine + '\n\n' + m.fix);
+      d.authKind = String(res.authKind || '');
+      d.authFix = m.fix;
+      return d;
+    }
     case 'neterr':
       return s('请求发不出去', '网络错误' + (res.detail ? '：' + res.detail : ''),
-        '连 ' + host + ' 时出错' + (res.detail ? '：' + res.detail : '') + '。'
-        + '\n\n检查本机代理、防火墙，以及地址里的端口。');
+        '连 ' + host + ' 时出错' + (res.detail ? '：' + res.detail : '') + '。\n\n'
+        + '检查本机代理、防火墙，以及地址里的端口。');
     default:
       return null;
   }
@@ -3199,6 +4009,15 @@ function hintShort() {
   return '';
 }
 
+/** 中间模态窗：**只有设置页那三个按钮**（测试连接 / 立即翻译 / 清空缓存并全部重翻）会用。
+ *
+ *  2026-12-10 03:40 用户定死：「我们只在设置按钮的那 3 个地方有中间弹窗，其他所有地方都不需要」。
+ *  判据是「打断成本」：他人在设置界面、刚按了这个键，本来就在处理这件事，盖一屏不打断任何别的工作；
+ *  而翻译过程中（浏览页、列表、自动路径）他不知道会弹，盖屏就是纯打断 —— 那些一律铃铛。
+ *
+ *  ⚠ 例外：`timeout` / `neterr` 这两类即使从设置页发起也不弹窗（走铃铛）。
+ *  模型没响应、请求中断属于**翻译流程**问题，不适合用整窗讲一套配置修法 —— 见 gateModel。
+ */
 function showModelDialog(kind, title, text) {
   try {
     const api = contextRef.api;
@@ -3206,6 +4025,10 @@ function showModelDialog(kind, title, text) {
       // 用 text 不用 bbcode：bbcode 要按 BBCode 语法解析，标签写法随宿主版本变；
       // text 是纯文本、保留 \n 换行，正文里写的换行一定会正确显示。
       const content = { text: String(text == null ? '' : text), options: { wrap: true } };
+      // 只有一个按钮。曾经在这里加过「不再提示」，被用户否掉了，理由是对的：
+      // 指纹已经保证「同一份配置同一个错误只弹一次」，那个按钮不增加任何能力，
+      // 只会让他误以为「我把所有提示都永久关了」（实际作用域只是这一份配置）。
+      // 想不被烦的用户根本不会去点翻译，也就永远触发不到弹窗 —— 天然就是静音的。
       Promise.resolve(api.showDialog(kind, title, content, [{ label: '知道了' }]))
         .catch((e) => log('warn', 'model dialog fail', String(e)));
       return true;
@@ -3215,28 +4038,267 @@ function showModelDialog(kind, title, text) {
 }
 
 /**
- * 升级后首次自动重建时，模型没连上 → 弹一次窗（每个版本只弹一次）。
- * 为什么不能只发系统通知：通知几秒就消失，用户装完新版第一眼看到「界面还是旧的模组名」，
- * 只会以为汉化坏了，根本不知道是模型没开。这个弹窗就是「更新完第一次」的那次交代。
- * 落盘 gate-shown.json 记版本，同版本不再弹；下个版本升级重新弹。
- * 返回 true = 弹窗已出（调用方别再叠通知，两条通道只走一条）。
+ * 接口配置指纹：接口地址 / 模型名 / 密钥任一变了就换一个值。
+ * 只用来判断「用户动过配置没有」，不承担别的语义 —— 所以用短 hash 而不是存原文：
+ * gate-shown.json 是明文文件，密钥绝不能出现在里面。
+ * 归一化：地址去尾部斜杠并小写（http://HOST/v1/ 和 http://host/v1 是同一个人填的），
+ * 模型名与密钥只去首尾空白（大小写有意义）。
  */
-function showGateDialogOnce(d, code) {
-  const ver = extVerOf();
-  const shown = readJson(GATE_SHOWN_PATH, null);
-  if (ver && shown && shown.ver === ver) return false;   // 本版已交代过
-  const ok = showModelDialog(d.kind, d.title, d.text);
-  if (ok) {
-    try { saveJson(GATE_SHOWN_PATH, { ver, code, at: Date.now() }, 'gate dialog shown'); }
-    catch (e) { log('warn', 'gate shown mark fail', String(e)); }
+function fnv1a(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
   }
-  return ok;
+  return ('0000000' + h.toString(16)).slice(-8);
+}
+
+function cfgFingerprint() {
+  const p = (cfg && cfg.provider) || {};
+  const base = String(p.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+  const model = String(p.model || '').trim();
+  const key = String(p.apiKey || '').trim();
+  return fnv1a(base + '\u0000' + model + '\u0000' + key);
+}
+
+/** 读交代记录，只认「同一份配置」的记录（配置变了等于没交代过）。 */
+function readGateRecord() {
+  const rec = readJson(GATE_SHOWN_PATH, null);
+  if (!rec || typeof rec !== 'object') return null;
+  if (rec.fp !== cfgFingerprint()) return null;   // 用户改过配置：上一次的表态不再适用
+  return rec;
+}
+
+/**
+ * 错误大类：同类错误之间来回跳，不该当成「新问题」重新弹窗。
+ * 实测场景（2026-12-09 审计 P1-5）：本地模型加载过程中，探活这次超时（timeout）、
+ * 下次连接被拒（refused，服务还没起来），code 一变就被判成 fresh → 每次启动弹一遍，
+ * 与「同一份配置只交代一次」完全相反。但跨类必须重新说 —— 三种修法完全不同：
+ *   没填配置 / 连不上 / 密钥被拒。
+ * 记录里仍存具体 code（诊断要用），只在比较时归到大类。
+ */
+function gateFamily(code) {
+  // 表内联在函数里：模块级 const 会让「按函数名抽取」的测试沙箱拿不到它
+  // （f02345 就是这么炸的：gateFamily is not defined）。
+  const t = {
+    noprovider: 'config', nomodel: 'config',
+    refused: 'connect', timeout: 'connect', dns: 'connect', neterr: 'connect',
+    offline: 'net',        // 「本机没网」独立一类：修法是去连网，不是去启动模型服务
+    auth: 'auth',
+  };
+  return t[code] || ('c:' + String(code || ''));
+}
+
+/**
+ * 这件事（哪个 code）交代过没有。返回 'fresh' / 'acked'。
+ * 判据是「同一份配置 + 同一类错误」—— 配置一改指纹就变，上一次的「知道了」自动作废，该说还的说。
+ * 版本号不参与：有指纹就不需要「每版一次」这种近似，否则升级会推翻用户已经看过的结论。
+ */
+function gateState(code) {
+  // A3：preGateNotified 按 code 记账、但从前从不随配置作废 —— 用户改了配置（指纹变），
+  // 自动路径仍以为「这条提示过了」，静默。这里借 gateState 这个每次闸门必经的单点，
+  // 在指纹变化时把按 code 的会话记账一次性清掉，让新配置能重新提示一次。
+  // 指纹只有 cfgFingerprint() 一份实现（readGateRecord 也用它），不另写算法。
+  // typeof 守卫：本函数会被测试按源码抽进沙箱，preGateNotified / preGateNotifiedFp
+  // 这两个模块级变量不在那个作用域里；抽出来跑时按「无需清理」处理，行为与旧版一致。
+  const fp = cfgFingerprint();
+  if (typeof preGateNotified !== 'undefined' && typeof preGateNotifiedFp !== 'undefined'
+    && preGateNotifiedFp !== fp) {
+    for (const k of Object.keys(preGateNotified)) delete preGateNotified[k];
+    preGateNotifiedFp = fp;
+  }
+  const rec = readGateRecord();
+  if (!rec) {
+    // 落盘失败/没落成时的会话兜底：本会话已经交代过一次，就别在同一会话里反复弹。
+    // A2：但这个兜底必须绑指纹 —— 否则本会话改了配置（fp 变、readGateRecord 返回 null），
+    // 旧的布尔 true 会把「新配置的新错误」误判成已交代，静默到重启。
+    // typeof 守卫：测试沙箱可能没注入 gateShownFp，此时退回旧的布尔语义（不破坏老断言）。
+    const sameCfg = (typeof gateShownFp === 'undefined') || gateShownFp === fp;
+    return (gateShownThisSession && sameCfg) ? 'acked' : 'fresh';
+  }
+  if (gateFamily(rec.code) !== gateFamily(code)) return 'fresh';
+  return 'acked';
+}
+
+/**
+ * 记下「这件事已经让他知道了」。弹窗一出现就记（模态窗挡在中间，用户必然看到了）。
+ * 记录里带配置指纹：他改了设置就自动作废，重新交代。
+ */
+function markGate(code, extra) {
+  gateShownThisSession = true;
+  // A2：会话兜底标记跟着这次交代所用的配置指纹走，改配置后 gateState 判 fresh。
+  // 测试沙箱按源码抽 markGate 时没这个变量；sloppy 模式下赋值只落到沙箱全局，不影响断言。
+  gateShownFp = cfgFingerprint();
+  const payload = {
+    fp: cfgFingerprint(),
+    code,
+    ver: extVerOf() || '',
+    at: Date.now(),
+  };
+  if (extra) Object.assign(payload, extra);
+  if (saveJson(GATE_SHOWN_PATH, payload, 'gate explained') === false) {
+    log('warn', 'gate explained mark not persisted', { code });
+  }
+}
+
+/**
+ * 铃铛卡上的一句话：说清「哪件事没成、为什么、去哪改」。
+ * 以前只写「这次翻译没有开始」——卡片本来就不自动消失（notifySticky），
+ * 用户点开还是不知道是模型没开、密钥错了还是地址不对，也不知道去哪个页面，
+ * 白白占着一个永久位置却没给出任何可用信息（2026-12-09 审计 P0-1）。
+ */
+function gateNoticeMsg(d, action, code, tail, authKind) {
+  const why = (d && d.short) ? d.short : '原因见日志';
+  // 一句话修法。表内联在函数里而不是模块级常量：测试沙箱是按函数抽取注入的，
+  // 模块级常量不会跟着走，抽出来就 ReferenceError（F-023-45 踩过一次）。
+  const t = {
+    noprovider: '填「接口地址」和「模型名」，再点「测试连接」',
+    nomodel: '填「模型名」；不知道填什么，点它旁边的「获取可用模型」',
+    offline: '这台电脑现在上不了网，恢复后再试（本地模型不受影响）',
+    refused: '这个地址上没有服务在接：本地模型先把服务起起来，云端核对地址和端口',
+    timeout: '确认服务没卡住；本地大模型刚启动时第一轮加载要几十秒',
+    dns: '地址里的域名拼错了，或者本机 DNS / 代理有问题',
+    auth: '核对密钥有没有复制完整；本地模型把 API Key 清空',
+    neterr: '检查代理、防火墙，以及地址里的端口',
+  };
+  let fix = t[String(code || '')] || '点「测试连接」看具体原因';
+  // 0.24 反审（修3）：401/403 的修法必须跟着结论走。短话早就分五类（「密钥可能没问题，
+  // 是上游渠道不可用」），修法却只有「核对密钥有没有复制完整」→ 同一张卡自相矛盾。
+  // 五类修法不在这里另写一版：正文那份（describePreflight 的 m.fix，按 authKind 选好的）
+  // 随 d 带过来，这里只把「· 甲／· 乙」压成「甲；乙」—— 铃铛 message 行内渲染，不许有换行。
+  // authKind 为空（服务商没给原因）时保持原兜底句：不猜，也不替服务商下结论。
+  const kind = String(authKind || (d && d.authKind) || '');
+  if (String(code || '') === 'auth' && kind && d && d.authFix) {
+    fix = String(d.authFix).split('·').map((x) => x.trim()).filter(Boolean).join('；');
+  }
+  // ⚠ 不许用 \n 排版：铃铛卡的 message 是行内渲染，换行会被压成空格，
+  //   三行变一段——「…是空的修：填…」两句黏在一起（2026-12-09 真机截图实测）。
+  //   所以只用标点分段：句号断因果，冒号引出修法，括号收去处。
+  // A5：尾句按错误类别来。offline/dns/neterr/timeout 是网络/环境或服务问题，
+  //   「去设置 → 模组名汉化改配置」对它们没用，还把用户引到无关的地方；
+  //   配置类（没填地址/模型名、密钥被拒、域名/端口填错）才保留那句去处。
+  // 表内联在函数里：本函数被测试按源码抽进沙箱，模块级常量拿不到（F-023-45 踩过）。
+  const c = String(code || '');
+  const netTail = {
+    offline: '（连上网后下一轮自动接着翻）',
+    dns: '（域名或 DNS 修好后下一轮自动接着翻）',
+    neterr: '（网络或防火墙恢复后下一轮自动接着翻）',
+    timeout: '（服务恢复后下一轮自动接着翻）',
+  };
+  const act = action || '翻译';
+  // 补修 A1：「测试连接」只是点一下看通不通，没有「下一轮自动接着翻」这回事。
+  // 同一个 id 的卡会被「立即翻译 / 重翻」先撤后发，那些动作仍保留原尾句。
+  // 配置类尾句（改完下一轮生效）说的是设置生效，不是自动重翻，测试场景也成立，不动。
+  const where = (act === '测试连接' && netTail[c])
+    ? '（这次只测试连接，不会自动接着翻）'
+    : (netTail[c] || '（设置 → 模组名汉化，改完下一轮生效）');
+  return act + '没开始：' + why + '。怎么修：' + fix
+    + (tail ? '；' + tail : '')
+    + where;
+}
+
+/**
+ * 闸门失败的交代通道：默认**只发铃铛**；只有设置页那三个按钮才可能走中间窗。
+ *
+ * 最终判据（2026-12-10 03:40 用户定死，之前改过三次，这是定稿）：
+ *   ① **位置**：只有设置页那三个按钮（测试连接 / 立即翻译 / 清空缓存并全部重翻）允许中间窗 ——
+ *      他人在设置界面、主动点了键，盖一屏不打断任何别的工作。
+ *   ② **性质**：即使在那三处，`timeout`（模型没响应）/ `neterr`（请求中断）也只发铃铛 ——
+ *      那是翻译流程问题，不是「配置填错了」，用整窗讲一套修法反而误导。
+ *   ③ 其余一切（浏览页、列表右键、翻译所选、自动路径、启动重建）→ 铃铛。
+ *
+ * 返回三态：
+ *   'shown'   = 这条通知发出去了
+ *   'already' = 同一份配置同一个大类错误已经交代过，静默是正确的
+ *   （不再有 'failed'：发铃铛不存在「弹不出来」）
+ */
+/** 修好了就把「已交代」的记录抹掉（F-023-48）。
+ *  不抹的后果：他修好一次、用得挺好，之后模型又挂了 —— 指纹没变、错误大类没变，
+ *  gateState 判 acked，一声不吭。用户原话说的就是这种「弹了之后哪里没改完」。
+ *  代价：模型反复掉线时会重新交代（每会话最多一次，可接受）。 */
+function clearGateMark() {
+  gateShownThisSession = false;
+  // A2/A3：清记录时会话兜底的指纹、按 code 的自动路径记账一起作废 ——
+  //  否则修好了又坏（或改了配置）会拿着旧标记静默。
+  // 指纹仍只有 cfgFingerprint() 一份；preGateNotified 的 typeof 守卫同 gateState。
+  gateShownFp = '';
+  if (typeof preGateNotified !== 'undefined') {
+    for (const k of Object.keys(preGateNotified)) delete preGateNotified[k];
+  }
+  if (typeof preGateNotifiedFp !== 'undefined') preGateNotifiedFp = '';
+  try { fs.unlinkSync(GATE_SHOWN_PATH); } catch (e) { /* 本来就没有，正常 */ }
+  // readJson 会从 .tmp 救援：markGate 写盘失败留下 tmp 时，只删主文件等于没清 ——
+  // 下次 readGateRecord 又把旧记录救回来，判「已交代过」，每版一次的交代被绕开。
+  // G1 修补：清标记 = 连 tmp 一起删。
+  try { fs.unlinkSync(GATE_SHOWN_PATH + '.tmp'); } catch (e) { /* 同上：tmp 本来就没有，正常 */ }
+  // 0.24 反审（修2）：挂起中的闸门卡一并作废 —— 用户已把问题修好（点「测试连接」成功会走到
+  // 这里），1.5 秒后补发成功会把刚删的记录写回去、还弹一张过期的「翻译没开始」。
+  // typeof 守卫：本函数会被测试按源码抽进沙箱，这两个模块级变量不在那个作用域里。
+  if (typeof gatePendingCode === 'string') gatePendingCode = '';
+  if (typeof pendingNotice !== 'undefined' && pendingNotice
+    && pendingNotice.id === 'modname-zh-gate') pendingNotice = null;
+}
+
+/** 发一条闸门铃铛卡（不去重）。markGate 一起做 —— 发出去就算「他知道了」。
+ *  extra: { title, tail } —— 调用方要改标题（如「缓存已清空，重翻没开始」）或补一句
+ *  「接下来怎么继续」时用。tail 必须是**不带换行的一小句**（铃铛 message 行内渲染）。 */
+function pushGateNotice(d, code, action, extra) {
+  const ex = extra || {};
+  // 同一件事只该有一张卡：前面可能已经为同一个 code 发过，先撤掉再发，
+  // 否则铃铛里会叠两条几乎一样的（用户点两次翻译就是两条）。
+  try { contextRef.api.dismissNotification('modname-zh-gate'); } catch (e) { /* 撤不掉就叠着，不影响 */ }
+  // 0.24 终审（修6）：挂机时看门狗已经发过「自动翻译已暂停」，用户再点「立即翻译」又被预检拦下时
+  // 会多出一张闸门卡 —— 同一根因两张卡、措辞还不同。闸门卡信息更全（带修法），比「已暂停」有用，
+  // 所以发闸门卡时把 modeldown 那张撤掉。（batchNetGuard 的 net 卡不在此列：QUIET 已挡掉配置类）
+  // ⚠ 撤卡挪到了下面「真发出去之后」（0.24 反审 修10）—— 见那段注释，不要挪回这里。
+  // 0.24 终审（修4）：只有真发出去了才算「他知道了」。排队等补发时先记 code，
+  // 等 flushPendingNotice 成功再落盘 —— 否则「通知丢了、记录已写」= 永久静默。
+  // 补修 A3：返回值交给 notifyGateOnce 决定是否记「按 code 的会话账」——
+  // 只有真发出去才算数，入队/被丢都不能记账（与上面的落盘判据同一条）。
+  const sent = notifySticky({
+    id: 'modname-zh-gate',
+    type: d.kind === 'info' ? 'warning' : 'error',
+    title: ex.title || d.title,
+    message: gateNoticeMsg(d, action, code, ex.tail, d.authKind),
+  });
+  if (sent) markGate(code);
+  else gatePendingCode = code;
+  const delivered = !!sent;
+  // 0.24 反审（修10）：撤 modeldown 必须在「这张闸门卡真发出去了」之后 —— 放在发通知之前，
+  // 入队的那一瞬间旧闸门卡撤了、modeldown 撤了、新卡还在补发队列里，铃铛里会空一下。
+  // 闸门卡自己的「先撤旧再发」保留：同 id，各宿主替换行为不一致，先撤更稳。
+  // 0.24 反审（修11，只记不改）：撤掉 modeldown 后 modelDownNotified 不复位，所以同一段挂机里
+  // 用户再点一次「立即翻译」被拦时不会再补一张「自动翻译已暂停」。这是设计内取舍（F-023-48d：
+  // 同一段挂机只发一张卡），闸门卡的修法信息更全，不比 modeldown 差。
+  // typeof 守卫：本函数会被测试按源码抽进沙箱，gatePendingCode 不在那个作用域里。
+  if (typeof gatePendingCode !== 'string' || gatePendingCode !== code) {
+    try { contextRef.api.dismissNotification('modname-zh-modeldown'); } catch (e) { /* 撤不掉不影响 */ }
+  }
+  return delivered;
+}
+
+function notifyGateOnce(d, code, action) {
+  if (gateState(code) !== 'fresh') return 'already';
+  // 补修 A3：入队不是「发出去了」。返回 queued 让 dialogOnce 分支不记账，
+  // 等 flushPendingNotice 真发出去后再补记（或 6 次补发全败后清账重试）。
+  return pushGateNotice(d, code, action) ? 'shown' : 'queued';
+}
+
+/**
+ * 「模型没响应 / 请求中断」是**翻译流程**问题，不是「配置填错了」。
+ * 2026-12-10 03:36 用户拍板：这类错误哪怕从设置页三按钮发起，也只发铃铛、
+ * 不弹中间窗；配置类（没填地址/密钥被拒/域名错）在设置页仍保留中间窗（03:40 拍板）。
+ * 唯一判据放这里：gateModel 的 fromSettings 分支与设置页 test() 共用，
+ * 不许两处各写一份 code 比对（A1 通道分裂的根因就是原先只有 gateModel 做了排除）。
+ */
+function isFlowProblem(code) {
+  return code === 'timeout' || code === 'neterr';
 }
 
 /** 翻译类动作的统一闸门。true = 放行。
- *  manual：用户主动点的（按钮 / 右键 / 菜单）→ 弹窗说清，弹不出来才退回通知；
- *  opts.dialogOnce：升级后首次自动重建 → 弹窗，但每个版本只弹一次（见 showGateDialogOnce）；
- *  其它自动触发（安装钩子 / 状态变更）→ 只发一次通知、不弹窗，否则每次状态变更都糊一脸。
+ *  manual：用户主动点的（按钮 / 右键 / 菜单）→ 必须让他知道为什么没跑起来；
+ *  opts.dialogOnce：自动重建（插件自己发起，用户没点任何东西）→ 只在没交代过时弹一次；
+ *  其它自动触发（安装钩子 / 状态变更）→ 只发一条通知、不弹窗，否则每次状态变更都糊一脸。
  *  预检自己出错一律放行：宁可让真正的翻译流程去报错，也不能卡在探活上。 */
 async function gateModel(manual, action, opts) {
   let res;
@@ -3244,22 +4306,103 @@ async function gateModel(manual, action, opts) {
   catch (e) { log('warn', 'preflight crash', String(e)); return true; }
   lastPreflight = res;
   log('info', 'model preflight', { code: res.code, ok: res.ok, manual: !!manual });
-  if (res.ok) { clearAnomaly(['modname-zh-gate']); return true; }
+  if (res.ok) {
+    // 通了 = 问题解决：撤掉那张红卡，并抹掉「已交代」记录。
+    // 只撤卡不抹记录的后果：他修好过一次、之后又挂了，指纹没变 → 判 acked → 一声不吭（F-023-48）。
+    clearAnomaly(['modname-zh-gate']);
+    clearGateMark();
+    return true;
+  }
   const d = describePreflight(res);
   if (!d) return true;
-  if (manual) {
-    // 用户是点完按钮才看到这个弹窗的：正文末尾补一句因果，否则他只看懂「配置有问题」，
-    // 不知道刚才那一下到底跑没跑。
-    const body = d.text + '\n\n（这一次没有开始翻译，按上面的步骤改好再点一次就行。）';
-    if (!showModelDialog(d.kind, d.title, body)) {
-      notifySticky({ id: 'modname-zh-gate', type: d.kind === 'info' ? 'warning' : 'error', title: d.title, message: '这次' + (action || '翻译') + '没有开始', noDismiss: true });
+  const code = res.code;
+  const st = gateState(code);
+
+  if (opts && opts.dialogOnce) {
+    // ⚠ 这个分支必须排在 manual 前面（F-023-45）。自动重建那条路传的是
+    //   `{ dialogOnce: true, manual: true }` —— manual:true 在那里只用来驱动 forceAll，
+    //   不代表用户刚点了按钮。以前 manual 分支在最前面，dialogOnce 永远进不来：
+    //   没配接口的用户每次启动、第 25 秒都弹一整窗「还没填翻译接口」，
+    //   而且预检拦下后 _rebuild 不清，下次启动继续弹 → N 网评论原话
+    //   「不填接口那些，这个扩展会经常弹窗，希望优化下」（2026-12-09）。
+    // 现在：只在「这份配置这件事还没交代过」时弹一次；交代过就静默 —— 启动不该反复打扰。
+    // 自动触发（启动自动重建 / 内部重排）→ 只发铃铛、不弹窗（见 notifyGateOnce）
+    // 补修 A3：只有真发出去（含补发成功，见 flushPendingNotice）才记账。
+    // 旧版无条件写 preGateNotified：入队但 6 次补发全败时账还在，本会话自动路径从此静默。
+    if (st === 'fresh' && notifyGateOnce(d, code, action) === 'shown') {
+      // 之后自动路径不要再补第二条（A3：记下这是哪份配置的账，改配置后 gateState 会清）
+      preGateNotified[code] = 1;
+      preGateNotifiedFp = cfgFingerprint();
     }
-  } else if (opts && opts.dialogOnce) {
-    // 弹窗成功就不再发通知；本版本已经弹过则完全静默（上次已经交代过，不必每次启动刷）
-    showGateDialogOnce(d, res.code);
-  } else if (!preGateNotified[res.code]) {
-    preGateNotified[res.code] = 1;
-    notifySticky({ id: 'modname-zh-gate', type: d.kind === 'info' ? 'warning' : 'error', title: d.title, message: '这次' + (action || '翻译') + '没有开始' });
+  } else if (opts && opts.fromSettings) {
+    // 设置页里主动点的按钮（「立即翻译」「清空缓存并全部重翻」）。
+    // 通道（2026-12-10 03:40 用户定稿）：**位置＋性质**双判据 ——
+    //   · 位置：中间窗只属于设置页三按钮（测试连接 / 立即翻译 / 清空并重翻），
+    //     他人在设置界面、刚按了键，盖一屏不打断别的活；其余路径一律铃铛。
+    //   · 性质：即便在这三处，timeout（模型没响应）/ neterr（请求中断）也只发铃铛 ——
+    //     那是翻译流程问题，不是配置填错，用整窗讲一套修法反而误导（03:36 拍板）。
+    //   · 配置类（没填地址/模型名、密钥被拒、域名错、整机没网）留中间窗给完整步骤。
+    // 这里与 test() 共用 isFlowProblem() 这一个判据，不许各写一份（A1）。
+    // 不去重：每次点都要给结果，这跟「启动时克制」是两回事。
+    // gateTail：调用方补一句「接下来怎么继续」（如清空后怎么接着翻）。
+    // ⚠ 铃铛 message 是行内渲染，tail 里**不许有换行**（铁律：\n 会被压成空格）。
+    // gateLead：模态窗正文的第一段（说清「点下去已经发生了什么」，如缓存已清空）。
+    // gateTail：一句「接下来怎么继续」，模态窗和铃铛共用 —— 所以**不许有换行**。
+    // gateTitle：只给铃铛用的短标题（模态窗标题固定用 d.title）。
+    const lead = String((opts && opts.gateLead) || '');
+    const tail = String((opts && opts.gateTail) || '');
+    // 例外（2026-12-10 03:36 用户）：「模型没响应 / 请求中断」是翻译流程问题，
+    // 不是「配置填错了」，哪怕从设置页发起也不该用整窗讲一套修法 —— 只发铃铛。
+    // 其余（没填地址 / 没填模型名 / 密钥被拒 / 域名解析不了 / 连接被拒 / 整机没网）
+    // 都是「必须去改配置或环境」的确定结论，留在中间窗里给完整步骤。
+    // 判据单点 isFlowProblem()：与设置页 test() 共用，别再复制一份 code 比对（A1）。
+    const flowProblem = isFlowProblem(code);
+    if (flowProblem) {
+      pushGateNotice(d, code, action, { title: (opts && opts.gateTitle) || '', tail });
+    } else {
+      const body = (lead ? lead + '\n\n' : '') + d.text
+        + (tail ? '\n\n' + tail : '\n\n（这一次没有开始，按上面的步骤改好再点一次就行。）');
+      if (!showModelDialog(d.kind, d.title, body)) {
+        // 宿主没有 showDialog：退回铃铛，但绝不能静默
+        pushGateNotice(d, code, action, { title: (opts && opts.gateTitle) || '', tail });
+      } else {
+        markGate(code);
+      }
+    }
+  } else if (manual) {
+    // 用户自己点了按钮 / 右键 / 菜单（**不在设置页**：列表里的「翻译所选」「右键翻译」）：
+    // **一定要告诉他为什么没跑起来**，但通道是铃铛（F-023-47）：
+    // 他要的是列表变中文，不是被一整个窗口盖住去读排障指南 —— 他可能正在列表里干别的。
+    // 不去重：他主动要这个功能却用不了，每次都得看见原因（F-023-46 用户原话：
+    // 「他下次要用他又不知道，然后又没有弹窗了，他就不知道了」）。
+    pushGateNotice(d, code, action);
+  } else if (!preGateNotified[code]) {
+    // 自动路径（安装钩子 / 状态变更）也不能每次启动都发：内存去重只活一个会话，
+    // 用户一天开十次就收十条（2026-12-09 真机实测：第三、四轮各一条）。
+    // 通道规则（2026-12-09 用户定：按「是否要打断」定死，不按谁先跑）：
+    //   升级首启有 _rebuild 待建 → 由重建那条走**铃铛**，自动路径不许抢名额
+    //   （否则同一件事这次一条、下次一条，看起来像两套行为）；没有待建任务 → 自动路径同样只发**一条铃铛**。
+    // 只在 fresh（这份配置没交代过）时发：交代过就静默，等用户真的要用时再说。
+    // 0.24 终审（修8）：跟 pushGateNotice 同一个病 —— 发出去才算数。
+    // ① notifySticky 没发出去就置 preGateNotified = 1，本会话再也不试；
+    // ② markGate 无条件落盘 = 「通知丢了、记录已写」→ 这份配置永久静默。
+    const rebuildPending = !!(cache && cache._rebuild);
+    if (st === 'fresh' && !rebuildPending) {
+      // 0.24 反审（修3）：这一处以前连 code 都没传，卡片只能拿到兜底的「点「测试连接」看具体原因」；
+      // 要按 authKind 说对 401 的修法，code 与 kind 都得带进来（五类文案取自 d.authFix，不另写）。
+      if (notifySticky({ id: 'modname-zh-gate', type: d.kind === 'info' ? 'warning' : 'error', title: d.title, message: gateNoticeMsg(d, action, code, '', d.authKind) })) {
+        preGateNotified[code] = 1;
+        preGateNotifiedFp = cfgFingerprint();   // A3：记账绑配置指纹，改配置后 gateState 会清
+        markGate(code);
+      } else {
+        // 排队等补发：等 flushPendingNotice 真发出去再落盘（与 pushGateNotice 同一个槽）
+        gatePendingCode = code;
+      }
+    } else {
+      // 本次不发（交代过 / 有重建任务），记账保持原语义
+      preGateNotified[code] = 1;
+      preGateNotifiedFp = cfgFingerprint();       // A3：同上
+    }
   }
   return false;
 }
@@ -3324,7 +4467,34 @@ function rawNameOf(mod) {
 }
 
 function needsTranslate(text) {
-  return !!text && LATIN.test(text) && !CJK.test(text);
+  // 0.22 修过「只认英文」的判据，但**只修了 DOM 层**（dom-translator 的
+  // `isTranslatable`/`okUnit` 走 `looksChinese`+`hasLetters`），模组名/批量链路
+  // 这条一直留在这里（0.22 文档 S2 记为「未修，逻辑不一致仍在」）。
+  // 旧写法 `LATIN.test(text) && !CJK.test(text)`：
+  //   · 纯西里尔 / 韩文 / 泰文 → LATIN 不匹配 → 永远判「无需翻译」，原文不动；
+  //   · 日文（汉字+假名）→ CJK 命中 → 判「已是中文」，同样不翻。
+  // 现在复用 DOM 层同一份判据（单点定义，不再复刻第二份）：
+  //   looksChinese = 含汉字且不含任何非拉丁文字 → 真中文/中英混排，不翻；
+  //   hasLetters   = ≥2 连续拉丁字母或任意非拉丁文字 → 有可译文字，翻。
+  if (!text) return false;
+  try {
+    if (domTranslator.looksChinese(text)) return false;
+    return domTranslator.hasLetters(text);
+  } catch (e) {
+    // 复核 A 指出的静默回归：domTranslator 的导出表被人动了（多出两个导出随便谁删一个），
+    // 这里会 ReferenceError/TypeError → 静默退回「只认英文」，界面上看不出、日志里也查不到。
+    // 全仓惯例是异常必须留痕，补一条 error（不抛，翻译主链不能因为日志挂掉）。
+    try { log('error', 'needsTranslate fell back to legacy', { err: String(e).slice(0, 120) }); } catch (e2) { /* ignore */ }
+    // A6：回退的结论方向必须和正常路径一致 —— 非拉丁文字（俄/泰/韩/日）仍判「需要翻译」。
+    // 旧回退 `LATIN && !CJK` 只认英文：泰文正常路径翻、异常回退却不翻，方向正好相反。
+    // 复用 core 导出的 NON_LATIN_WORD_RE（与 dom 层 NONLATIN_SCRIPT 逐字符同源，单一判据），
+    // 不在这里另写第二份非拉丁表。typeof 守卫：测试沙箱只抽本函数时 core 可能不在作用域，
+    // 此时退回旧布尔（正常路径未被破坏时根本走不到这里，不影响真实行为）。
+    let nonLatin = false;
+    if (typeof core !== 'undefined' && core && core.NON_LATIN_WORD_RE) nonLatin = core.NON_LATIN_WORD_RE.test(text);
+    else if (typeof NON_LATIN_WORD_RE !== 'undefined') nonLatin = NON_LATIN_WORD_RE.test(text);
+    return nonLatin || (LATIN.test(text) && !CJK.test(text));
+  }
 }
 
 function collectTargets(state, gameIdFilter) {
@@ -3608,8 +4778,7 @@ function collectDownloadTargets(state) {
   }
   const added = cacheEntryCount(cache) - cacheBefore;
   if (added > 0) {
-    saveJson(CACHE_PATH, cache, 'dl cache write');
-    log('info', 'dl cache filled', { added, total: cacheEntryCount(cache) });
+    if (saveJson(CACHE_PATH, cache, 'dl cache write')) log('info', 'dl cache filled', { added, total: cacheEntryCount(cache) });
   }
 
   // 诊断（P-NAME-05）：哪些下载行「有英文原名、cache 却查不到译文」——这些行只能显示英文。
@@ -4212,10 +5381,16 @@ async function translate(list, opts) {
     // 发请求前先确认模型连不连得上（0.16.5）：连不上就一条都不烧。
     // manual 必须透传：手动点按钮时要弹窗把四类原因说清。
     // 之前这里写死 false，手动点完模型没开会静默返回 —— 用户看到的就是「点了没反应」。
-    if (!(await gateModel(manual, '汉化'))) {
+    // 动作名统一叫「翻译」：以前这里写「汉化」，右键点「翻译此模组」失败时，
+    // 弹窗却说「这次汉化没有开始」，用户以为触发的是另一个功能（审计 P2-7）。
+    if (!(await gateModel(manual, '翻译', opts))) {
       const d = describePreflight(lastPreflight);
       return { applied, failed: 0, error: '模型接口未就绪：' + ((d && d.short) || '未知原因') };
     }
+    // 前置检查通过、这一轮真要开翻了：批超时重发计数归零（F-023-52）
+    // typeof 防御：translateAllFresh 会被测试单独抽到沙箱里跑，抽出去后
+    // 同级的 resetNetRetryRound 不在作用域里。
+    if (typeof resetNetRetryRound === 'function') resetNetRetryRound();
 
     const lanes = Math.max(1, Math.min(10, cfg.concurrency || 5));
     // #34：「开始翻译」toast 也只留给手动 —— auto 轮有实时队列面板，再来一条 toast 就是连环弹窗的另一半。
@@ -4314,11 +5489,12 @@ async function translate(list, opts) {
       }
       if (formatRejected > 0) log('info', 'format rejected', { n: formatRejected, applied, failed });
     }
-    saveJson(CACHE_PATH, cache, 'translate done');
-    // F-019-22：把本轮实际档位写进日志，部署后云端/本地真机直接可核，不用猜
-    const epDone = core.endpointProfileOf(cfg.provider && cfg.provider.baseUrl);
-    log('info', 'done', { applied, cacheOnlyOk, failed, lanes, why,
-      endpoint: epDone.kind, ctxFallback: epDone.ctxFallback, maxItems: epDone.maxItems });
+    if (saveJson(CACHE_PATH, cache, 'translate done')) {
+      // F-019-22：把本轮实际档位写进日志，部署后云端/本地真机直接可核，不用猜
+      const epDone = core.endpointProfileOf(cfg.provider && cfg.provider.baseUrl);
+      log('info', 'done', { applied, cacheOnlyOk, failed, lanes, why,
+        endpoint: epDone.kind, ctxFallback: epDone.ctxFallback, maxItems: epDone.maxItems });
+    }
     if (failed > 0) {
       // 有成功 = 接口一定是通的，这时再提「模型没连上」就是自相矛盾的提示。
       // 全失败才可能整批被模型拒；但预检已经放行了，所以也不能甩「去测连接」——
@@ -4344,8 +5520,8 @@ async function translate(list, opts) {
     return { applied, cacheOnlyOk, failed };
   } catch (e) {
     log('error', 'translate crashed', String((e && e.stack) || e));
-    notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '翻译出错', message: String(e).slice(0, 50) });
-    return { applied: 0, failed: 0, error: String(e).slice(0, 60) };
+    notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '翻译出错', message: stripKindTag(String(e)).slice(0, 50) });
+    return { applied: 0, failed: 0, error: stripKindTag(String(e)).slice(0, 60) };
   } finally {
     running = false;
   }
@@ -4373,6 +5549,17 @@ function applyCachedSilently() {
     // 写侧键已统一到 canonicalName，裸取 cache[t.raw] 在旧缓存键下恒为 undefined，
     // 于是每次启动都白跑一遍 applyTranslation（还会顺手覆盖掉人工改过的显示名）。
     if (cur === t.cached) continue;
+    // G3-④（0.24 修复轮）：cur 已是中文且 ≠ 译文 = 用户手改过的显示名（或词库漂移
+    // 对账已清键后的旧贴值）。启动静默贴回的唯一合法场景是「状态层还是英文原名、
+    // 缓存里有译文」—— 此时 cur 不含中文，照常贴。cur 含中文说明显示名已经定了，
+    // 再 dispatch 就是把用户刚改的名字盖回旧译文（最可达触发：用户手动改名后重启）。
+    // 词库漂移对账在本函数之前跑（glossary-drift-test 组 3 钉死顺序），漂移键的
+    // cached 已为 null 被上面 filter 掉，不会走到这里被本守卫误伤。
+    if (cur && CJK.test(cur)) {
+      log('info', 'silent cache apply skipped (user-edited name)', {
+        modId: String(t.modId || '').slice(0, 40), cur: String(cur).slice(0, 40) });
+      continue;
+    }
     if (applyTranslation(t, t.cached)) n++;
   }
   if (n > 0) log('info', 'silent cache applied', { n });
@@ -4522,8 +5709,15 @@ function nothingToTranslate(name) {
   // `고해상도 텍스처 팩`）会算出 0 个残留词 → 判「无需翻译」直接跳过；而 DOM/UI 链用的是
   // core 的 `hasWord`（认这些文字区块）→ 会翻。同一模组一处中文一处英文。
   // 判据取 core 的模块级单点（typeof 守卫：沙箱抽本函数时 core 可能不在作用域）。
+  // 0.24 复核 A 曾抓到：core 的 NON_LATIN_WORD_RE **旧版只覆盖 7 个区块**（西里尔/希腊/
+  // 假名/谚文/希伯来/阿拉伯），比 dom-translator 的 NONLATIN_SCRIPT 窄 —— 泰文/老挝/缅甸/
+  // 格鲁吉亚/亚美尼亚/天城文等名经 needsTranslate 放行后，在这里 nonLatin.test 为 false →
+  // 走 residueWords 按 [A-Za-z0-9] 切出 0 词 → 判「无需翻译」continue —— 等于没修。
+  // 现已把 core 的 NON_LATIN_WORD_RE 扩到 **19 段**（19 个码位区间，与 dom 的 NONLATIN_SCRIPT
+  // 逐段一致），这里仍「优先用覆盖更全的那份」（dom → core 单点），防两份表以后又各走各的。
   let nonLatin = null;
-  if (typeof NON_LATIN_WORD_RE !== 'undefined') nonLatin = NON_LATIN_WORD_RE;
+  if (typeof domTranslator !== 'undefined' && domTranslator && domTranslator.NONLATIN_SCRIPT) nonLatin = domTranslator.NONLATIN_SCRIPT;
+  else if (typeof NON_LATIN_WORD_RE !== 'undefined') nonLatin = NON_LATIN_WORD_RE;
   else if (typeof core !== 'undefined' && core && core.NON_LATIN_WORD_RE) nonLatin = core.NON_LATIN_WORD_RE;
   if (nonLatin && nonLatin.test(s)) return false;
   return residueWords(s.replace(/_+/g, ' ')).length === 0;
@@ -4778,7 +5972,7 @@ async function refineByWords(text) {
   }
   // 中文夹中文的空格去掉：`自动应用 剑油 重生 插件` → `自动应用剑油重生插件`。
   // 只吃「汉字 + 空格 + 汉字」，`模组技能槽页面重制版 1.8` 这种中文接数字不受影响。
-  out = out.replace(/([\u4e00-\u9fa5])[ \t]+(?=[\u4e00-\u9fa5])/g, '$1');
+  out = out.replace(/([\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, '$1');
   return out;
 }
 
@@ -4814,6 +6008,11 @@ function normSelection(sel) {
 /** @param opts.manual 用户主动点的是 true：模型连不上时弹窗说清原因。
  *  升级后的自动重建走默认 false（只发通知，不弹窗，不打断启动）。 */
 async function translateAllFresh(want, dlIds, opts) {
+  // 新的一轮翻译：批超时重发次数与探活结论一起归零（F-023-52）。
+  // 只在本次应用打开内计数、不落盘 —— 用户原话「只计数应用打开内的这一次」。
+  // typeof 防御：translateAllFresh 会被测试单独抽到沙箱里跑（f02250），
+  // 抽出去后同级的 resetNetRetryRound 不在作用域里。
+  if (typeof resetNetRetryRound === 'function') resetNetRetryRound();
   const manual = !!(opts && opts.manual);
   // #38/v14-P2-6：quiet = 成功后不弹「开始重翻/重翻完成」toast（自动重建路径用）。
   // 以前自动重建靠 manual:true 驱动 forceAll，副作用是启动 25 秒后弹两条 toast——
@@ -4833,10 +6032,17 @@ async function translateAllFresh(want, dlIds, opts) {
     // 才排 60s 重试，最后一次撞锁留标志等下次启动，写死时间就是谎话（反向审计发现）。
     // 手动路径文案保持原样。
     if (quiet && manual) {
-      notify({
-        id: 'modname-zh-rebuild-wait', type: 'info', displayMS: 12000,
-        title: '正在等翻译腾空', message: '版本重建撞上正在跑的翻译，这一轮先让路，不用管它',
-      });
+      // 每次启动都可能撞上（_rebuild 没销账时），所以只交代一次；之后只写日志。
+      // 用户原话的反面：「不用管它」的事不该每次开机都提醒一遍。
+      if (rebuildWaitNotified) {
+        log('info', 'rebuild waiting for running batch (already notified)');
+      } else {
+        rebuildWaitNotified = true;
+        notify({
+          id: 'modname-zh-rebuild-wait', type: 'info', displayMS: 12000,
+          title: '正在等翻译腾空', message: '版本重建撞上正在跑的翻译，这一轮先让路，不用管它',
+        });
+      }
     } else {
       notify({ id: 'modname-zh-busy', type: 'info', displayMS: 6000, title: '正在翻译中', message: '等这一轮跑完再点' });
     }
@@ -4938,6 +6144,16 @@ async function translateAllFresh(want, dlIds, opts) {
         // 若先走同步会把即将删掉的旧译文又贴回状态层，等于白点。
         // ⚠ 本块与 syncAllDisplayNamesFromCache（启动自愈链）**刻意镜像**：
         // 契约唯一「缓存=真源」，改一处必须改另一处。
+        // 0.24 终审 A / 终审 B（两路独立审计各自命中同一处）：上面这句注释原本是**空头
+        // 支票** —— 启动链 0.24 已加「显示名含汉字就跳过」，本块没镜像过来。用户把手改
+        // 名改成中文（或中英混排 `UE4SS 中文版`）后再点「立即翻译」(keepExisting)，
+        // 下面这个 dispatch 会拿缓存译文把他刚改的名字盖回去；重启链挡住了、翻译链没挡，
+        // 两条链结论分裂。与 applyCachedSilently（:5338）、启动自愈链同口径：
+        // disp 已含汉字即视为「用户已定名」，本轮整条不碰 —— 不能只挡 dispatch 而继续
+        // 往下送翻，送翻回来的译文经 applyTranslation 照样会写回 customFileName。
+        // forceAll（= manual && !keepExisting，「清空缓存并全部重翻」）例外：那是用户
+        // 明示要求重来一遍，覆盖是预期行为。
+        if (disp && !forceAll && CJK.test(disp)) continue;
         if (disp && Array.isArray(bases) && !forceAll) {
           // #41：候选挑选收敛到 pickBaseTranslation —— 跳过被降权的污染候选（以前这里
           // 只按 bases 顺序取第一个有缓存的，降权名照样上位），保英文名单的短路也搬进函数。
@@ -5175,8 +6391,7 @@ async function translateAllFresh(want, dlIds, opts) {
       // 下次启动 cacheRebuildPending 仍为真 → 25 秒后再全量清缓存白翻一遍。
       if (failed === 0 && cache._rebuild !== undefined) {
         delete cache._rebuild;
-        saveJson(CACHE_PATH, cache, 'rebuild flag cleared by fresh success');
-        log('info', 'rebuild flag cleared', { by: 'translateAllFresh' });
+        if (saveJson(CACHE_PATH, cache, 'rebuild flag cleared by fresh success')) log('info', 'rebuild flag cleared', { by: 'translateAllFresh' });
       }
       log('info', 'fresh translate done', { applied, cacheOnlyOk, failed, skipped, retried: retry.length, why, persisted });
       // ── 0.18 方向A（用户 2026-11-09 拍板）：重翻完成 → 立即把新缓存同步到状态层 ──
@@ -5212,8 +6427,13 @@ async function translateAllFresh(want, dlIds, opts) {
       } else if (!persisted) {
         // 翻成功了但没落盘：这是「数据会丢」级别的事，必须永久卡片说清楚，
         // 不能混在「N 条成功」里（那种提示等于骗人）。
+        // 0.24 反审（修4）：这张卡讲的是同一次磁盘故障，id 必须跟 saveJson 那张
+        // 「译文没能存到磁盘」一样是 modname-zh-persist —— 以前这里是 nid（modname-zh-fresh），
+        // 同一根因两张永久卡并排挂着。同 id 后宿主按 id 替换，后来的盖掉前面的。
+        // 发之前先撤旧的：不是所有宿主都按 id 替换，先撤一次更稳。
+        try { contextRef.api.dismissNotification('modname-zh-persist'); } catch (e) { /* 撤不掉不影响 */ }
         notifySticky({
-          id: nid, type: 'error', title: '模组名重翻完成，但译文没存进磁盘',
+          id: 'modname-zh-persist', type: 'error', title: '模组名重翻完成，但译文没存进磁盘',
           message: `${applied} 条译文只在内存里，重启 Vortex 就会丢。检查磁盘空间、目录写权限或杀软/同步盘占用后，再点一次「一键汉化模组名」。`,
         });
       } else {
@@ -5244,8 +6464,8 @@ async function translateAllFresh(want, dlIds, opts) {
     return await translate(full);
   } catch (e) {
     log('error', 'translateAllFresh crashed', String((e && e.stack) || e));
-    notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '重翻出错', message: String(e).slice(0, 50) });
-    return { applied: 0, failed: 0, error: String(e).slice(0, 60) };
+    notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '重翻出错', message: stripKindTag(String(e)).slice(0, 50) });
+    return { applied: 0, failed: 0, error: stripKindTag(String(e)).slice(0, 60) };
   } finally {
     running = false;
   }
@@ -5747,6 +6967,8 @@ async function translateSelected(instanceIds) {
       const d = describePreflight(lastPreflight);
       return { applied, failed, error: '模型接口未就绪：' + ((d && d.short) || '未知原因') };
     }
+    // 同上：真正开翻前把这一轮的重发计数归零（F-023-52）。typeof 防御同另外两处。
+    if (typeof resetNetRetryRound === 'function') resetNetRetryRound();
     // F-019-25（用户 12:27）：「翻译此模组」只清**选中这一条**的旧译文。
     //  第四轮复用 retranslateName 带入了一个真实误伤：它对 domCache/failCache 按
     //  子串包含扫整张表，短名会连带删掉一大片无关条目 —— 那才是「清掉一批」。
@@ -5765,8 +6987,7 @@ async function translateSelected(instanceIds) {
       dropN++;
     }
     if (dropN > 0) {
-      saveJson(CACHE_PATH, cache, 'selected retranslate cache drop');
-      log('info', 'selected retranslate cache dropped', { n: dropN });
+      if (saveJson(CACHE_PATH, cache, 'selected retranslate cache drop')) log('info', 'selected retranslate cache dropped', { n: dropN });
     }
     notify({ id: 'modname-zh-sel', type: 'info', displayMS: 6000, title: '开始翻译模组名', message: `${pending.length} 条` });
     const lanes = Math.max(1, Math.min(10, cfg.concurrency || 5));
@@ -5854,8 +7075,8 @@ async function translateSelected(instanceIds) {
     return { applied, cacheOnlyOk, failed };
   } catch (e) {
     log('error', 'translateSelected crashed', String((e && e.stack) || e));
-    notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '翻译出错', message: String(e).slice(0, 50) });
-    return { applied: 0, failed: 0, error: String(e).slice(0, 60) };
+    notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '翻译出错', message: stripKindTag(String(e)).slice(0, 50) });
+    return { applied: 0, failed: 0, error: stripKindTag(String(e)).slice(0, 60) };
   } finally {
     running = false;
   }
@@ -6006,15 +7227,21 @@ async function syncAllDisplayNamesFromCache(state, opts) {
       if (mod.type === 'collection' && !(cfg && cfg.includeCollections)) continue;
       const disp = String((mod.attributes || {}).customFileName || '').trim();
       if (!disp) continue;                     // 无显示名归正常翻译流程
+      // 0.24 终审 T2：显示名里已经含汉字，说明它要么是用户手改、要么是已落地的译文 ——
+      // 启动自愈不该拿缓存去覆盖它。这条与 applyCachedSilently 的新守卫同口径
+      // （那里挡的是「cur 含中文就跳过静默贴回」），两处是同一件事的镜像，必须一起挡，
+      // 否则中英混排的手改名（`UE4SS 中文版`）会在这里被盖回缓存译文。
+      // 0.24 终审 A：判据统一走 CJK 常量。原先这里裸写 `\u4e00-\u9fff`，而 CJK 常量
+      // （:101）另一份口径，含扩展 A 汉字的显示名会在一处被拦、另一处漏过。
+      // 0.24 终审 A：本行下方原先还有一条 0.18 的 `heal: base uncached` 诊断，判据也是
+      // 「disp 含汉字」—— 本行 continue 一进来它就永远走不到，是死代码（读日志的人会
+      // 以为「中文名 + 缓存全无」还有留痕，其实一条都不出）。它的判据本身也已不成立：
+      // 缓存键是**英文原名**，中文 disp 查缓存恒不命中，等于每个中文名都该报一条纯噪。
+      // 既然这里已决定「含汉字即尊重现有名」，就删掉这条诊断，不留空壳。
+      if (CJK.test(disp)) continue;
       if (isFixedMod(modId)) continue;         // 固定名单：同步不碰（0.18）
       const bases = englishBaseNameOf(mod, modId, dupSet);
       if (!Array.isArray(bases)) continue;
-      // 0.18 诊断（与 translateAllFresh 同款，但这里**每次启动必跑**，不依赖手动重翻）：
-      // 显示名是中文、bases 非空、却全部不在缓存 → 静默消失的实锤（真机 UE4SS Console
-      // v1.8.9 / Better Jiggle v2.6.3 挂旧错名，重翻队列里 0 痕迹）。
-      if (/\u4e00-\u9fff/.test(disp) && bases.length && !bases.some((b) => b && nameCacheOf(b))) {
-        log('warn', 'heal: base uncached', { en: String(bases[0]).slice(0, 60), disp: disp.slice(0, 36) });
-      }
       // bases 空 = 连候选名都取不到 —— 列 attributes 才能看 Vortex 到底存了什么
       if (!bases.length) {
         const a = (mod && mod.attributes) || {};
@@ -6043,6 +7270,8 @@ async function syncAllDisplayNamesFromCache(state, opts) {
           const hitB = (typeof nameCacheOf === 'function') ? nameCacheOf(b) : null;
           if (hitB) cands.push({ base: b, zh: hitB });
         }
+        // 7022 已把含汉字的名字整条 continue 走，这里不再需要那半个守卫
+        // （0.24 终审 C/D/E 三路都点了这条死分支）。
         const why = (typeof healGuardReason === 'function') ? healGuardReason(disp, cands, zh) : '';
         if (why) {
           log('info', 'heal skip', {
@@ -6142,7 +7371,7 @@ async function healStaleDownloadNames(state, only) {
     const usable = !!zh && zh !== cur && CJK.test(zh)
       && !/\.(zip|7z|rar|tar\.gz|tgz|rar[0-9]+|zip[0-9]+|7z[0-9]+|r[0-9]{2}|z[0-9]{2})$/i.test(zh)
       && !/(?<![0-9])\.[0-9]{3}$/.test(zh)
-      && !/(?<![意音])(?:译|譯)[\s\u3000·・\-–—_、，。：:]*(?:\d+)?[\s\u3000·・\-–—_、，。：:]*[文名](?:(?:[\s\u3000·・\-–—_]*)(?:如|说明|說明|一览|一覽|统一|統一|备注|備註|備注|列表|简介|簡介|汇总|匯總|注释|註釋|註解)|(?![\u4e00-\u9fa5]))/.test(zh)
+      && !/(?<![意音])(?:译|譯)[\s\u3000·・\-–—_、，。：:]*(?:\d+)?[\s\u3000·・\-–—_、，。：:]*[文名](?:(?:[\s\u3000·・\-–—_]*)(?:如|说明|說明|一览|一覽|统一|統一|备注|備註|備注|列表|简介|簡介|汇总|匯總|注释|註釋|註解)|(?![\u4e00-\u9fff]))/.test(zh)
       && !/(版本|模组|插件|补丁|扩展|工具|汉化|翻译|合集|管理器|加载器|编译器|编辑器|框架|助手)[\s\u3000]*\1/.test(zh);
     if (!usable) {
       bumpNameFail(failKey, cfg && cfg.provider && cfg.provider.model, cur);
@@ -6178,6 +7407,28 @@ async function healStaleDownloadNames(state, only) {
 function makeSettingsComponent() {
   const h = React.createElement;
 
+  /** 鼠标点完按钮后让它失焦。
+   *
+   *  ⚠️ 这段**不是**白边的修法（白边真因见 btnStyle 的注释：内联 border-color 被删）。
+   *  留着它只是为了「鼠标点过的按钮不再长期占着焦点」这一件事 —— 键盘 Tab 来的焦点不受影响
+   *  （只挂 mouseup），所以不会破坏键盘操作的可见焦点环。
+   *  只处理本页（`.vmz-settings` 内）的按钮，宿主自己的按钮一个不碰。
+   */
+  let focusBlurBound = false;
+  function bindSettingsFocusBlur() {
+    if (focusBlurBound) return;
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    focusBlurBound = true;
+    document.addEventListener('mouseup', (e) => {
+      const el = e && e.target;
+      if (!el || typeof el.closest !== 'function') return;
+      const btn = el.closest('button');
+      if (!btn || !btn.closest || !btn.closest('.vmz-settings')) return;
+      // 下一拍再失焦：同拍失焦会让 onClick 里的 setState 看起来「按钮先弹回去了」
+      setTimeout(() => { try { btn.blur(); } catch (err) { /* 失焦失败不影响功能 */ } }, 0);
+    }, true);
+  }
+
   /** 设置页按钮的悬停/按下反馈（F-023-41，2026-12-09 用户指出「点了很生硬，没有动画」）。
    *
    *  为什么必须注入 CSS：本页按钮全用内联 style（`btnStyle`），内联样式**没法写 `:hover` / `:active`**，
@@ -6190,20 +7441,29 @@ function makeSettingsComponent() {
   function ensureSettingsCss() {
     try {
       if (typeof document === 'undefined' || !document.head) return;
+      // 先绑「点完失焦」：它在下面的早退之后也必须生效（style 已经注入过就不再往下走了）
+      // typeof 防御：`ensureSettingsCss` 会被测试单独抽出来在假 document 里跑（f023-settings-feedback
+      // 验「注入幂等」），抽出去后同级的这个函数不在作用域里。用 typeof 判存在，
+      // 抽出来跑不会抛 ReferenceError，真实环境里它存在、照常执行。
+      if (typeof bindSettingsFocusBlur === 'function') bindSettingsFocusBlur();
       if (document.getElementById('vmz-settings-css')) return;
       const st = document.createElement('style');
       st.id = 'vmz-settings-css';
       st.textContent = [
         '.vmz-settings button { transition: filter .12s ease, transform .07s ease,',
         '  box-shadow .12s ease, opacity .12s ease; }',
-        // ⛔ 这里不能用 border-color：按钮的边框写在内联 style 里（`border: 1px solid …`），
-        //    内联优先级高于样式表，实测 border-color 改了等于没改（computed 仍是 #666）。
-        //    改用 box-shadow 画一圈描边 —— 内联 style 里没有 box-shadow，能生效。
-        '.vmz-settings button:hover:not(:disabled) { filter: brightness(1.35);',
-        '  box-shadow: 0 0 0 1px var(--brand-primary, #4a9eff); }',
+        // 悬停只加亮度，不画描边：以前这里用 box-shadow 画了一圈
+        //（当时是因为内联 border 改不动），结果鼠标停在按钮上时看起来也像「多了个白边」。
+        // 现在整排按钮只有背景亮度变化，不再有任何环。
+        '.vmz-settings button:hover:not(:disabled) { filter: brightness(1.35); }',
         '.vmz-settings button:active:not(:disabled) { transform: translateY(2px) scale(.96);',
         '  box-shadow: inset 0 2px 6px rgba(0,0,0,.55); filter: brightness(.8); }',
-        '.vmz-settings button:focus-visible { outline: 2px solid var(--brand-primary, #4a9eff); outline-offset: 1px; }',
+        // 键盘聚焦时给一圈品牌色，鼠标点击不给（`:focus-visible` 只对键盘生效）。
+        // ⚠️ 别再往这里加 `outline: none` 去「修白边」：2026-12-10 02:28 探针实测，
+        //    白边是内联 `border-color` 被 React 删掉后回落到 currentColor（近白）导致的，
+        //    跟 outline / 焦点完全无关。把焦点环也压掉只会让键盘操作失去可见焦点。
+        '.vmz-settings button:focus-visible { outline: 2px solid var(--brand-primary, #4a9eff);',
+        '  outline-offset: 1px; }',
         '.vmz-settings button:disabled { cursor: default; }',
         // 干活中的转圈指示：画在按钮右侧**内边距里**（绝对定位，不占文档流），
         // 所以按钮宽度、在行里的位置一个像素都不变（上一版改文字导致整行位移）。
@@ -6265,6 +7525,9 @@ function makeSettingsComponent() {
         lexCount: Object.keys(lex()).length,
         loc: locStat,
         locMsg: '',
+        // 「获取可用模型」的结果（F-023-47）。不落盘：这是接口的瞬时状态，
+        // 存下来下次启动显示一份可能已经过期的清单，比空着更误导。
+        models: { loading: false, ids: null, err: '', code: '', at: 0 },
       };
       this._alive = true;
     }
@@ -6314,8 +7577,15 @@ function makeSettingsComponent() {
     }
 
     save(patch) {
+      // 换接口地址前先记住旧地址：模型清单只对「查它的那个接口」有效，
+      // 地址一换，上一份清单就是别的服务商的模型名，照着填只会更错。
+      const prevBase = String(((this.state.cfg || {}).provider || {}).baseUrl || '').trim().replace(/\/+$/, '');
       const next = Object.assign({}, JSON.parse(JSON.stringify(DEFAULT_CFG)), this.state.cfg, patch);
       this.setState({ cfg: next });
+      const ppBase = (patch && patch.provider) || {};
+      if (typeof ppBase.baseUrl === 'string' && String(ppBase.baseUrl || '').trim().replace(/\/+$/, '') !== prevBase) {
+        this.setState({ models: { loading: false, ids: null, err: '', code: '', at: 0 } });
+      }
       // 防抖写盘：只推迟写文件，内存 cfg 仍立刻更新（连内存一起延迟会让「填完就点翻译」用旧配置）
       scheduleCfgWrite();
       Object.assign(cfg, next); // 保持同一引用，DOM 层与翻译层才能即时读到新配置
@@ -6349,9 +7619,18 @@ function makeSettingsComponent() {
     flash(text, ok, opts) {
       if (opts && opts.quiet) return;
       try {
-        const one = String(text).replace(/^[✓✗×…]\s*/, '').replace(/\s+/g, ' ');
-        // 阶段性反馈：6 秒后自己消失。>5000 才不会被 canBeToast 抢去走底部 toast。
-        notify({ id: 'modname-zh-flash', type: ok === false ? 'error' : 'success', displayMS: 6000, message: one.length > 30 ? one.slice(0, 30) + '…' : one });
+      const one = String(text).replace(/^[✓✗×…]\s*/, '').replace(/\s+/g, ' ');
+      // 失败消息放宽到 120 字：30 字会把关键信息砍掉一半 ——
+      // 「还差「模型名」。接口里能用的有：deepseek-flash…」就是被这条截断的（2026-12-09 实测）。
+      // 成功消息仍留 30 字（一句话说得完，长了反而占地方）。
+      const limit = ok === false ? 120 : 30;
+      // 停留时长按「要不要读」分两档（F-023-48 通知盘点）：
+      //   成功 6 秒（一句话，扫一眼就够）；失败 12 秒 —— 失败消息放宽到 120 字以后，
+      //   6 秒根本读不完，用户看到的就是「有个红条闪了一下就没了」。
+      //   两档都 >5000，不会被 canBeToast 抢去走底部 5 秒 toast。
+      // 这一档是「一件事发生了」类：仍然自动消失，不占永久卡位（永久卡只给还没解决的问题）。
+      const ms = ok === false ? 12000 : 6000;
+      notify({ id: 'modname-zh-flash', type: ok === false ? 'error' : 'success', displayMS: ms, message: one.length > limit ? one.slice(0, limit) + '…' : one });
       } catch (e) { /* 提示失败不影响主流程 */ }
     }
 
@@ -6368,6 +7647,61 @@ function makeSettingsComponent() {
       this.flash(`✓ ${label} = ${v}${v !== n ? '（已按边界）' : ''}`, true);
     }
 
+    /** 联网问接口「你有哪些模型」，把清单落在「模型名」输入框下面（F-023-47）。
+     *  用户原话：在模型名那里加个按钮，联网获取可支持的模型名。
+     *  三点设计：
+     *   ① 点名字直接填进输入框 —— 比「复制再粘贴」少两步，所以**不做复制按钮**
+     *      （2026-12-09 22:0x 用户否掉：「你点击就已经填上去了，还要复制全部干什么」）；
+     *      名字本身保留 `user-select: text`，要在别处用照样能选中复制。
+     *   ② 「这个接口不给列表」不等于「接口里没模型」：/models 返回 404/405/非 JSON/空数组
+     *      的端点很多（有些服务商就是不开放），这时必须说「不提供列表、照文档填」，
+     *      不能说「没模型」，否则用户会跑去换地址。
+     *   ③ 连不上时直接复用预检的结论（同一个 d.short），不另造一套说法。 */
+    async listModels() {
+      const p = (this.state.cfg && this.state.cfg.provider) || {};
+      const base = String(p.baseUrl || '').trim().replace(/\/+$/, '');
+      if (!base) {
+        this.flash('先填「接口地址」，再点「获取可用模型」', false);
+        return;
+      }
+      this.setState({ models: { loading: true, ids: null, err: '', code: '', at: 0 } });
+      let r;
+      try { r = await probeOnce(base, String(p.model || '').trim(), p.apiKey || ''); }
+      catch (e) { r = { ok: false, code: 'neterr', base, detail: String(e).slice(0, 80) }; }
+      if (!this._alive) return;
+      if (r.ok === false) {
+        const d = describePreflight(r);
+        const shortMsg = (d && d.short) || '取不到模型列表';
+        this.setState({ models: { loading: false, ids: null, err: shortMsg, code: r.code, at: Date.now() } });
+        this.flash('✗ ' + shortMsg, false);
+        return;
+      }
+      const ids = Array.isArray(r.ids) ? r.ids.filter((x) => String(x || '').trim()) : null;
+      if (!ids || ids.length === 0) {
+        // 三种情况分开说，别都塞一个「不提供列表」：空数组 / 端点没实现 / 返回的不是 JSON。
+        let why;
+        if (ids && ids.length === 0) {
+          why = '这个接口返回了空列表（有些服务商不开放模型列表），照服务商文档把模型名填进来。';
+        } else if (r.status && r.status >= 400) {
+          why = '这个接口不提供模型列表（HTTP ' + r.status + '），照服务商文档把模型名填进来。';
+        } else {
+          why = '这个接口的 /models 没返回模型列表，照服务商文档把模型名填进来。';
+        }
+        this.setState({ models: { loading: false, ids: null, err: why, code: 'nolist', at: Date.now() } });
+        this.flash('接口不给模型列表，照服务商文档填模型名', false);
+        return;
+      }
+      this.setState({ models: { loading: false, ids, err: '', code: 'ok', at: Date.now() } });
+      this.flash('接口里有 ' + ids.length + ' 个模型，点名字直接填入', true);
+    }
+
+    /** 收起模型清单。用户 2026-12-09 22:0x：「点出来之后关不掉了」——
+     *  清单是临时诊断结果，必须能主动收起来，否则它会一直占着设置页半屏。
+     *  只清 state，不写盘、不影响已填进「模型名」的值。 */
+    closeModelList() {
+      this.setState({ models: { loading: false, ids: null, err: '', code: '', at: 0 } });
+    }
+
     async test() {
       this.setState({ testing: true, busy: 'test' });
       this.flash('… 正在连模型', true);
@@ -6379,16 +7713,27 @@ function makeSettingsComponent() {
         // 而下面那条测试翻译只能说「没收到有效译文」—— 用户正是被那句话带去查错地方。
         const pre = await modelPreflight(true);
         lastPreflight = pre;
-        // 只差模型名：顺手把接口里能用的列出来，省得用户去别处翻
-        if (pre.code === 'nomodel' && base) {
-          const lib = await probeOnce(base, '', p.apiKey || '');
-          if (lib.ids && lib.ids.length) {
-            throw new Error('还差「模型名」。接口里能用的有：' + lib.ids.slice(0, 6).join('、')
-              + (lib.ids.length > 6 ? ' 等' : '') + '。挑一个填进「模型名」再点这里');
-          }
-        }
+        // ⚠ 这里**不许**顺手去查模型清单（2026-12-09 22:0x 用户实测打回）：
+        //   原话「没填模型名点测试连接，会直接触发那个获取可用模型的功能……有的服务厂商不让获取模型呢」。
+        //   「测试连接」的职责只有一个：告诉他这次通不通。凡是它会顺带做别的事，
+        //   用户就无法预料点下去会发生什么（面板突然多出一块、还关不掉）。
+        //   查清单是独立按钮的事，只能由用户明确点它才发生。
+        //   nomodel 在这里直接落到下面 describePreflight 的弹窗，正文里告诉他去点那个按钮。
         const d = describePreflight(pre);
-        if (d) throw new Error(d.title + '：' + d.short);
+        if (d) {
+          // 通道表（2026-12-10 03:40 定稿）：中间窗只属于设置页三按钮 —— 测试连接 / 立即翻译 /
+          // 清空并重翻；配置类错误（没填地址/密钥被拒/域名错）在这里给完整分步修法，
+          // 宿主没有 showDialog 时退回页面那行字，绝不静默。
+          // A1（2026-12-10 03:36 拍板）：timeout（模型没响应）/ neterr（请求中断）是翻译
+          // 流程问题，不是配置填错 —— 与旁边的「立即翻译」「重翻」用同一个判据
+          // isFlowProblem()：只发铃铛，不弹中间窗。改前这里无条件弹窗，同一类错误在相邻
+          // 两个按钮上走两种通道；改后三条按钮对 timeout/neterr 一致。
+          if (isFlowProblem(pre.code)) {
+            pushGateNotice(d, pre.code, '测试连接');
+          } else if (showModelDialog(d.kind, d.title, d.text)) markGate(pre.code);
+          else this.flash('✗ ' + d.title + '：' + d.short, false);
+          return;
+        }
         if (!base) throw new Error('请先填接口地址');
         let model = String(p.model || '').trim() || await core.pickModel(base, p.apiKey || '');
         if (!model) throw new Error('拿不到模型列表，请手动填模型名');
@@ -6404,6 +7749,11 @@ function makeSettingsComponent() {
         // 现在：返回空 → 才算没通；原样退回 → 通过，但明确点出它不影响实际使用。
         const got = out && out[0];
         if (!got) {
+          // 0.24 终审（修5）：429/5xx 被 core 归到「网络类」→ 整批重发耗尽 → 返回 null，
+          // 正好落进下面那句「查模型是不是对话模型」—— 限流被讲成模型类型问题。
+          // translateBatch 把最近一次真实错因挂在返回值 __err 上（core:2884），读它，别猜。
+          const last = String((out && out.__err) || '');
+          if (/\bHTTP\s+(?:429|5\d\d)\b/i.test(last)) throw new Error(core.apiErrHint(last));
           // 走到这里说明地址通、密钥没被拒（预检都过了），不许再让人回去查接口地址。
           // 只剩两类可查：模型类型不对 / 上下文不够。
           throw new Error('接口和密钥都通，但模型没返回任何文本（查模型是不是对话模型）' + preflightHint());
@@ -6413,23 +7763,34 @@ function makeSettingsComponent() {
         // -1 是已判定不可译的专名（模型两次原样返回），> RETRY_MAX 是重试用尽，
         // 这两类清掉只会让它们再各烧一轮调用、然后照样失败。
         let revived = 0;
+        let revivedSaved = true;
         if (failCache && typeof failCache === 'object') {
           for (const k of Object.keys(failCache)) {
             if (k === '_ver') continue;
             const n = failCache[k];
             if (typeof n === 'number' && n > 0 && n <= domTranslator.RETRY_MAX) { delete failCache[k]; revived++; }
           }
-          if (revived > 0) saveJson(FAIL_PATH, failCache, 'fail revive');
+          if (revived > 0) revivedSaved = saveJson(FAIL_PATH, failCache, 'fail revive');
         }
         // 连接测试通过 = 模型确实活了：顺手叫醒 DOM 层（它可能还卡在 modelDown，
         // 否则界面文本得再等一次 2 分钟探活 —— 用户点这里就是想让它马上好）。
         kickDomLayer('test');
+        // 连接测试通过 = 之前那张「翻译没开始」的卡已经不成立了：
+        // 撤卡 + 抹掉「已交代」记录（以后真又坏了，得重新告诉他，不能吃老账沉默）。
+        // test() 不走 gateModel，所以这里必须自己收尾一遍（F-023-48）。
+        clearAnomaly(['modname-zh-gate']);
+        clearGateMark();
         const msg = `✓ 连接正常（模型：${model}）`
           + (echoProbe ? '，探活串被原样返回（本地小模型常见，不影响翻译）' : '')
-          + (revived > 0 ? `，${revived} 条已放回重试` : '');
+          + (revived > 0 && revivedSaved ? `，${revived} 条已放回重试` : '')  // 写盘失败就不吹「已放回」（重启会丢）
         this.flash(msg, true);
       } catch (e) {
-        const msg = '✗ ' + String(e && e.message ? e.message : e).slice(0, 80);
+        // 0.24 反审（修8）：apiErrHint 的返回值是**设计成拼接用**的（以「；」开头），
+        // 单独 throw 出来经 flash 就成了「✗ ；请求太频繁…」。这里是它唯一「独立成句」的
+        // 出口，所以只在这个显示点剥掉开头的分号；不动 apiErrHint 的返回值语义
+        // （其它调用点都是前置拼接，剥了会缺分隔）。放在这里而不是 throw 那一行：
+        // 既有断言（coverage-judge N4）按 `throw new Error(core.apiErrHint(last))` 原文定位。
+        const msg = '✗ ' + String(e && e.message ? e.message : e).replace(/^[；;]\s*/, '').slice(0, 80);
         this.flash(msg, false);
       } finally {
         this.setState({ testing: false, busy: '' });
@@ -6449,6 +7810,8 @@ function makeSettingsComponent() {
       }
       const c = this.state.cfg || {};
       const p = c.provider || {};
+      // 「获取可用模型」的查询结果（F-023-47）：loading / ids / err 三态，渲染时直接用
+      const ml = this.state.models || { loading: false, ids: null, err: '' };
       const draft = this.state.draft || {};
       // F-019-22 / F-019-26：只读档位识别（唯一判据在 translate-core.js）。
       // 旧 core 没有分档能力时宁可整行不显示，也不在这里另写第二份地址判据 /
@@ -6462,8 +7825,15 @@ function makeSettingsComponent() {
         background: 'var(--brand-bg-2, #2d2d2d)', color: 'inherit',
         border: '1px solid var(--brand-border, #555)', borderRadius: 3,
       };
+      // key 必须逐行唯一：以前是 key: label，而 5 个复选框行的 label 都是 ''，
+      // 五个兄弟节点拿到同一个 key → React 复用错节点，设置页上「采集模式 / 实验性 /
+      // 新安装自动翻译 / 同时汉化合集」整组被渲染了三遍（2026-12-09 真机截图发现）。
+      // 用渲染内自增序号而不是 label：label 会重复，序号不会；序号在 render 内初始化，
+      // 每次渲染都从 0 开始，顺序不变 → key 稳定，输入框不会因为 key 变化被重挂。
+      let rowSeq = 0;
       const row = (label, control) => h('div', {
-        key: label, style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 },
+        key: 'row' + (rowSeq++) + '-' + String(label || '').slice(0, 8),
+        style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 },
       }, h('label', { style: { width: 150, flexShrink: 0, textAlign: 'right' } }, label), control);
 
       const mkInput = (value, onChange, ph, type) => h('input', {
@@ -6478,9 +7848,24 @@ function makeSettingsComponent() {
         h('input', { type: 'checkbox', checked: !!value, onChange: (e) => onChange(e.target.checked) }),
         label);
 
+      /** 按钮基础样式。
+       *
+       *  ⚠️ 边框必须用 `borderWidth/Style/Color` 三个**长属性**写，不能用 `border` 简写。
+       *  这是「点过一次就多一圈白边」（F-023-48f）的真正根因，2026-12-10 02:28 用探针抓到：
+       *  变体样式（忙碌灰 / 绿色开关 / 橙色未应用）都是在 btnStyle 上补一个 `borderColor`，
+       *  切回空闲时 React 的内联样式 diff 只会**删掉**这条属性，而不是把旧值设回去；
+       *  `border-color` 一旦被删就回落到初始值 `currentColor`，而宿主深色主题的文字色是
+       *  `#f4f4f5`（近白）—— 于是那个按钮从此永久挂一圈白边，只有它一个，跟别的按钮不一致。
+       *  实测三拍对比（点之前 / 点下去 / 点完 300ms）：outline 全程是 none，
+       *  变的只有 border-top-color：`rgb(102,102,102)` → `rgb(244,244,245)`。
+       *  这里显式写出 `borderColor`，当键在基础样式里**存在**时，React 走的是「把值设回去」，
+       *  各状态来回切换边框颜色都回到 #666，白边不会再出现。
+       *  （`background` / `color` 本来就在基础样式里，所以忙碌态切回来是正常的 —— 这也反证了根因。）
+       */
       const btnStyle = {
         padding: '4px 14px', cursor: 'pointer', borderRadius: 3,
-        border: '1px solid var(--brand-border, #666)',
+        borderWidth: '1px', borderStyle: 'solid',
+        borderColor: 'var(--brand-border, #666)',
         background: 'var(--brand-bg-3, #3c3c3c)', color: 'inherit',
       };
       // F-023-41b（2026-12-09 04:56 用户：「效果有点弱，别的按钮直接就整个变灰」）：
@@ -6648,15 +8033,25 @@ function makeSettingsComponent() {
                 recent.slice(0, 15).map((it, i) => h('div', {
                   key: 'rc' + i, style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
                 },
-                  // 三态：✓ 真翻出来了 / ⊘ 模型判定无需翻译（灰，不是失败）/ ✗ 失败
+                  // 三态：✓ 真翻出来了 / ⊘ 无需翻译（灰，不是失败）/ ✗ 失败
                   it && it.noop
                     ? h('span', { style: { opacity: 0.5 } }, ' ⊘ ')
                     : h('span', { style: { color: (it && it.ok) ? '#4caf6a' : '#d9534f' } }, (it && it.ok) ? ' ✓ ' : ' ✗ '),
                   String((it && it.text) || '').slice(0, 46),
+                  // F-023-57：noop 有三种真实来源，面板按实际那一种说，不再一律写
+                  // 「专名/标识符，不送模型」—— 2026-12-10 04:49 用户就是拿
+                  // 「连接正常（模型：deepseek-flash）」来问「这个提示对吗」：
+                  // 它不是专名，是我们自己的中文通知文案。
                   it && it.noop
-                    ? h('span', { style: { opacity: 0.5 } }, ' 无需翻译（专名/标识符，不送模型）')
+                    ? h('span', { style: { opacity: 0.5 } }, ' ' + ({
+                      term: '专名/标识符，保留英文',
+                      cjk: '已是中文，无需翻译',
+                      echo: '模型原样返回，按原文保留',
+                    }[it.why] || '无需翻译'))
                     : ((it && it.ok) ? h('span', { style: { opacity: 0.8 } }, ' → ' + String(it.zh || '').slice(0, 34)) : null),
-                  h('span', { style: { opacity: 0.45 } }, '  ' + secs(it && it.ms)))))
+                  // noop 条目没进模型，「耗时」只是排队判断的时间，写出来会被读成「翻了 1.1 秒」。
+                  // 只在真发过请求的条目上显示。
+                  it && it.noop ? null : h('span', { style: { opacity: 0.45 } }, '  ' + secs(it && it.ms)))))
               : null,
             // ── 批量翻译（「清空缓存并全部重翻」「翻译选中」等按钮触发的路径）──
             // 以前这一段不存在：批量路径根本不写 liveStatus，面板全空，
@@ -6739,8 +8134,56 @@ function makeSettingsComponent() {
           mkInput(p.apiKey, (v) => this.save({ provider: Object.assign({}, p, { apiKey: v }) }),
             '本地模型不用填；云接口填 sk-...', 'password')),
         row('模型名（必填）',
-          mkInput(p.model, (v) => this.save({ provider: Object.assign({}, p, { model: v }) }),
-            '本地多个/云端几十个模型时自动选不可靠，必须指定：如 hy-mt2-7b / deepseek-chat')),
+          h('div', { style: { display: 'flex', gap: 6, flex: 1, minWidth: 0 } },
+            mkInput(p.model, (v) => this.save({ provider: Object.assign({}, p, { model: v }) }),
+              '本地多个/云端几十个模型时自动选不可靠，必须指定：如 hy-mt2-7b / deepseek-chat'),
+            // F-023-47（2026-12-09 用户要求）：旁边放一个按钮，联网问接口「你有哪些模型」，
+            // 结果落在下面那一块，点名字直接填入、也能整份复制。
+            // 以前要看到这份清单必须点「测试连接」并吃一个模态窗，为了拿一个名字被打断一次。
+            h('button', {
+              style: Object.assign({}, ml.loading ? btnStyleBusy : btnStyle, { flexShrink: 0 }),
+              disabled: !!ml.loading,
+              title: '用当前填的接口地址和密钥，向 /models 查一遍可用模型',
+              onClick: () => this.listModels(),
+            }, ml.loading ? '查询中…' : '获取可用模型'))),
+        // 清单面板：有结果才出现（不占位），可点选、可复制。
+        // data-zh-skip：这段是程序输出（模型 id），绝不能被 DOM 层当成英文界面文本送去翻。
+        (() => {
+          if (!ml.loading && !ml.ids && !ml.err) return null;
+          const cur = String(p.model || '').trim();
+          return h('div', {
+            key: 'modellist',
+            'data-zh-skip': '1',
+            style: {
+              margin: '0 0 8px 158px', fontSize: '12px', borderRadius: 3,
+              border: '1px solid var(--brand-border, #555)',
+              background: 'var(--brand-bg-2, #2d2d2d)', padding: '6px 8px',
+              maxHeight: 190, overflow: 'auto', lineHeight: 1.7,
+            },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, opacity: 0.9 } },
+              h('span', { style: { flex: 1, minWidth: 0 } }, ml.loading
+                ? '正在查这个接口有哪些模型…'
+                : (ml.err ? '✗ ' + ml.err : '接口里有 ' + ml.ids.length + ' 个模型，点名字直接填入「模型名」')),
+              // 关闭按钮：清单是临时诊断结果，用完必须能收起来
+              //（2026-12-09 22:0x 用户：「点出来之后关不掉了」）。
+              h('button', {
+                style: Object.assign({}, btnStyle, { padding: '0 8px', fontSize: '13px', lineHeight: '18px', flexShrink: 0 }),
+                title: '收起清单（不影响已填入的模型名）',
+                onClick: () => this.closeModelList(),
+              }, '×')),
+            (ml.ids || []).map((id, i) => h('div', {
+              key: 'ml' + i,
+              title: '点一下填入「模型名」',
+              style: {
+                cursor: 'pointer', padding: '1px 4px', borderRadius: 2,
+                fontFamily: 'monospace', userSelect: 'text', whiteSpace: 'nowrap',
+                overflow: 'hidden', textOverflow: 'ellipsis',
+                background: id === cur ? 'rgba(120,160,255,0.20)' : 'transparent',
+              },
+              onClick: () => this.save({ provider: Object.assign({}, p, { model: id }) }),
+            }, (id === cur ? '● ' : '· ') + id)));
+        })(),
         // F-0221-26（用户 23:43 要求）：模型名下方补一条「云端优先官方模型」的排障经验。
         // 只写提示、不改判据；data-zh-skip 防止这条说明被 DOM 层当待翻文本送模型。
         h('div', {
@@ -6769,18 +8212,29 @@ function makeSettingsComponent() {
             + '各模型的关法不同、有的模型关不掉，参数请查所用模型的官方文档，本扩展不内置任何指令。'
             + '核心参数（模型、消息、输出预算）与改变响应形态的字段（stream、tools 等）会被忽略。'
             + '填错导致接口报错时，清空此框即恢复。')),
-        row('',
-          mkCheck(!!c.collectMode, (v) => this.save({ collectMode: v }), '采集模式：把页面上遇到的英文记录到 collected.json（补全固定词表用）')),
         numRow('并发路数', 'concurrency', 1, 10,
           '同时向模型发几个请求。本地端点看服务端并发上限，云端按服务商限流填；填多了只会排队超时，不会更快。'),
         numRow('每批送翻条数', 'batchSize', 1, 50,
           '一次最多把多少条文本交给模型（默认 20 条文本，不是 20 个字）。每组条数按接口地址自动分档：本地端点最多 12 条（小模型输出稳定性），云端/远程端点最多 24 条；填更大只影响切批策略，不会突破该档位。长文本仍会自动按长度再切小批，一般不用改。'),
+        // 2026-12-10：采集模式从并发/批条数之前挪到本组（用户要求「挪到跟下面这几个
+        // 设置同一排」）——它是页面/内容采集相关开关，与实验性/自动翻译/合集同组；
+        // 并发路数/每批送翻条数是性能参数，留在原地不动。
         row('',
-          mkCheck(c.domTranslate !== false, (v) => this.save({ domTranslate: v }), '实验性：实时翻译页面上的英文（浏览页/合集详情/安装说明等）')),
+          mkCheck(!!c.collectMode, (v) => this.save({ collectMode: v }), '采集模式：把页面上遇到的英文记录到 collected.json（补全固定词表用）')),
+        row('',
+          mkCheck(c.domTranslate !== false, (v) => this.save({ domTranslate: v }),
+            '实验性：实时翻译页面上的英文（浏览页/安装说明等**页面文本**；不含合集名称——名称是下面那个开关）')),
         row('',
           mkCheck(c.autoTranslateOnInstall !== false, (v) => this.save({ autoTranslateOnInstall: v }), '新安装的模组自动翻译')),
         row('',
-          mkCheck(!!c.includeCollections, (v) => this.save({ includeCollections: v }), '同时汉化「合集 (Collections)」的名称')),
+          // 2026-12-10 用户问「实验性」和这条是否重复：核实结论——两者功能独立、不可合并。
+          // domTranslate 只翻译页面 DOM 文本（dom-translator.js 的 walk/MutationObserver，
+          // 全程不写 customFileName/名称字段）；本开关只管把合集的**名称**送翻并写进
+          // Vortex 名称字段（collectTargets/forceAll/healStale/syncAllDisplay 四条链）。
+          // 旧文案「合集详情」指详情页的页面文本，与名称无关，正是用户看到两个「合集」
+          // 起疑的根源，故改文案点清区别。
+          mkCheck(!!c.includeCollections, (v) => this.save({ includeCollections: v }),
+            '同时汉化「合集 (Collections)」的**名称**（写进 Vortex 名称字段；与上面的页面实时翻译相互独立）')),
         row('',
           // 2026-10-26 白盒核实（asar renderer.js @2842013）：Vortex 显示名取
           // customFileName || logicalFileName || fileName || name —— name 优先级最低，
@@ -6806,7 +8260,9 @@ function makeSettingsComponent() {
                 // 要连旧译文一起推翻重来，用下面那个「清空缓存并全部重翻」。
                 Object.keys(failCache).forEach((k) => { delete failCache[k]; });
                 saveJson(FAIL_PATH, failCache, 'fail record');
-                const r = await translateAllFresh(undefined, undefined, { manual: true, keepExisting: true });
+                // fromSettings（F-023-48）：这条只可能从设置页这个按钮发起 →
+                // 闸门失败走中间窗，不走铃铛。判据见 gateModel 里那段注释。
+                const r = await translateAllFresh(undefined, undefined, { manual: true, keepExisting: true, fromSettings: true });
                 const s = r || {};
                 // 销账（0.16.5 审计补）：_rebuild 是「清空过、还没重建」的欠账标记，
                 // 升级自动重建成功后由 clearRebuildFlag 销；手动这条路径跑成功了同样该销 ——
@@ -6861,12 +8317,12 @@ function makeSettingsComponent() {
               // 保留 _ver：手动清空后同版本内还能从 seed 恢复，删了就会被当成
               // 「跨版本」连 seed 一起跳过（那是升级才有的待遇）
               Object.keys(domCache).forEach((k) => { if (k !== '_ver') delete domCache[k]; });
-              saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge');
+              const okDomPurge = saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge');
               // 不能写包内的 domCache.seed.json：扩展目录是只读静态资源区，
               // 写失败时用户会看到「清空了，重启又回来」。改用 userData 里的忽略标记。
-              saveJson(SEED_SKIP_PATH, { ver: extVerOf(), at: Date.now() }, 'seed skip write');
+              const okSeedSkip = saveJson(SEED_SKIP_PATH, { ver: extVerOf(), at: Date.now() }, 'seed skip write');
               Object.keys(failCache).forEach((k) => delete failCache[k]);
-              saveJson(FAIL_PATH, failCache, 'fail cache purge');
+              const okFailPurge = saveJson(FAIL_PATH, failCache, 'fail cache purge');
               // 保留 _ver 并落戳：升级清空逻辑（cache reset for new version）按 _ver 判断，
               // 手动清完若不留戳，下次重启会被判「跨版本」再清一遍并自动全量重翻
               // —— 每重启一次就白烧一轮模型。留戳 = 只在这次版本内认账。
@@ -6875,12 +8331,12 @@ function makeSettingsComponent() {
               // 同样落 _rebuild：手动清完不点「立即翻译全部」就退出，重启能自动补建，
               // 不会留下「清了却不建」的空缓存。
               cache._rebuild = 1;
-              saveJson(CACHE_PATH, cache, 'cache purge');
+              const okCachePurge = saveJson(CACHE_PATH, cache, 'cache purge');
               // give-up 记账一并清（0.16.5）：按钮写着「清空全部翻译缓存(强制重翻)」，
               // 而 isGivenUp 会让试满 3 次的条目直接跳过模型 —— 不清这份账本，
               // 「强制重翻」对那批条目就是空话。清空后退让状态归零，本轮重新试满。
               nameFail = asDict({ _ver: extVerOf() });
-              saveJson(NAME_FAIL_PATH, nameFail, 'nameFail purge');
+              const okNfPurge = saveJson(NAME_FAIL_PATH, nameFail, 'nameFail purge');
               // ★ #29/A-11：seed 挪到 translateAllFresh 完成之后。以前在这里补种，
               //   紧接着 forceAll 清键循环把刚种的裸键又删光（白做），扩展名被送模型
               //   翻出已知坏译「恒星之刃：漩涡扩展包」，要等下次启动 seed 才纠正。
@@ -6893,12 +8349,32 @@ function makeSettingsComponent() {
               // 用户看到的就是「清了缓存也没用」（0.16.5 补）。
               kickDomLayer('purge');
               this.setState({ stats: { dom: 0, mod: cacheEntryCount(cache), fail: 0 } });
-              this.flash(`✓ 已清空 ${before.dom + before.mod + before.fail + before.nf} 条，开始全部重翻`, true);
+              // 五份缓存有一份没落盘就不许宣布「已清空」：内存清了盘没清，重启全回来（审计 N4）
+              if (okDomPurge && okSeedSkip && okFailPurge && okCachePurge && okNfPurge) {
+                this.flash(`✓ 已清空 ${before.dom + before.mod + before.fail + before.nf} 条，开始全部重翻`, true);
+              } else {
+                this.flash('✗ 清空失败：有几份缓存没能写进磁盘（详见日志），重启后会回来', false);
+              }
               // 这里以前还有一条内容完全相同的 notify，同 id 会覆盖，属于冗余；已删。
               // 按钮名字写着「并全部重翻」，就必须真的翻。以前这里只清不翻，
               // 提示却写「正在重翻」—— 用户等半天一条都没动（2026-10-29 用户指出）。
               // busy 已在清空动作前统一置上（v16 F-v16-10），这里不再重复 setState。
-              const rr = await translateAllFresh(undefined, undefined, { manual: true });
+              // fromSettings（F-023-48）：同上。这处更必须弹窗 —— 缓存已经清掉了，
+              // 如果重翻没起来却只在角落留一张卡，用户看到的是「清了缓存什么都没了」。
+              // F-023-48e（用户 2026-12-09 23:5x 拍板「先清空，连不上再弹窗」）：
+              // 顺序保持「先清后连」，但弹窗必须说清三件事 —— 已经清了什么、为什么没翻、
+              // 接下来怎么继续（点立即翻译 / 什么都不点等下次启动 / 想先验证点测试连接）。
+              const clearedN = before.dom + before.mod + before.fail + before.nf;
+              const rr = await translateAllFresh(undefined, undefined, {
+                manual: true,
+                fromSettings: true,
+                // 两套文案各管一个通道（F-023-50）：
+                //   中间窗（配置类失败时用）：gateLead 是正文第一段，说清「已经清空了」；
+                //   铃铛（超时/网络类时用）：gateTitle 是一行标题，gateTail 是一行尾巴。
+                gateLead: `缓存已全部清空（共 ${clearedN} 条），但这一轮没有开始重翻。`,
+                gateTitle: `缓存已清空（${clearedN} 条），重翻没开始`,
+                gateTail: '修好后点「立即翻译」继续，或什么都不点、下次启动自动接着翻（重建标记已保留）',
+              });
               // ★ #29/A-11：翻完再补种扩展名（原来种在清空后、被 forceAll 清键循环删光）。
               //   rr.error（模型没开）也要种：清空后扩展名唯一的正确来源就是它。
               try { seedExtensionNames(contextRef.api.getState()); } catch (e) { /* 补不上就保持英文 */ }
@@ -6916,7 +8392,10 @@ function makeSettingsComponent() {
               if (rr && rr.error) {
                 // #29/A-02：清键循环保留 `_` 元键后，`_rebuild` 在预检失败时仍活着，
                 // 提示必须把这条出路告诉用户（以前丢了标记，这句话也没得说）。
-                this.flash('✗ 已清空，但重翻没跑起来：' + rr.error + '（重建标记已保留，下次启动自动继续）', false);
+                // F-023-48e：闸门拦下时中间窗已经把「已清空 + 原因 + 怎么继续」讲全了，
+                // 这里再发一条就是同一件事说两遍 → quiet。非闸门类失败（真异常）照旧发。
+                this.flash('✗ 已清空，但重翻没跑起来：' + rr.error + '（重建标记已保留，下次启动自动继续）', false,
+                  { quiet: !!rr.preflight });
               }
             } catch (e) {
               log('error', 'clear dom cache', String(e));
@@ -6967,15 +8446,20 @@ function makeSettingsComponent() {
                   try { reverted = domRevertRef(rev) || 0; } catch (e) { log('warn', 'revert dom texts fail', String(e)); }
                 }
                 Object.keys(domCache).forEach((k) => { if (k !== '_ver') delete domCache[k]; });
-                saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge only');
+                const okDomPurgeOnly = saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge only');
                 // 必须写 seed-skip：同版本内 seed 恢复段的判据是「没被跳过 && domCount===0」，
                 // 清空后正好命中，不写就会把出厂种子灌回来 —— 用户看到「清空了，重启又回来」。
-                saveJson(SEED_SKIP_PATH, { ver: extVerOf(), at: Date.now() }, 'seed skip write');
+                const okSeedSkipOnly = saveJson(SEED_SKIP_PATH, { ver: extVerOf(), at: Date.now() }, 'seed skip write');
                 kickDomLayer('clear dom cache only');
                 this.setState({ stats: { dom: 0, mod: cacheEntryCount(cache), fail: this.state.stats.fail } });
-                this.flash(before
-                  ? `✓ 已清空浏览页译文缓存 ${before} 条${reverted > 0 ? `，${reverted} 处已还原为英文` : ''}，正在重新翻译`
-                  : '没有可清的浏览页译文缓存', true);
+                // 两份都没落盘就不许宣布「已清空」（审计 N4）：内存清了盘没清，重启种子灌回
+                if (okDomPurgeOnly && okSeedSkipOnly) {
+                  this.flash(before
+                    ? `✓ 已清空浏览页译文缓存 ${before} 条${reverted > 0 ? `，${reverted} 处已还原为英文` : ''}，正在重新翻译`
+                    : '没有可清的浏览页译文缓存', true);
+                } else {
+                  this.flash('✗ 清空失败：浏览页缓存没能写进磁盘（详见日志），重启后会回来', false);
+                }
               } catch (e) {
                 log('error', 'clear dom cache only', String(e));
                 this.flash('✗ 清空失败：' + String(e).slice(0, 60), false);
@@ -7360,8 +8844,7 @@ function main(context) {
       try {
         const nm = typeof normalizeCacheKeys === 'function' ? normalizeCacheKeys(cache) : 0;
         if (nm > 0) {
-          saveJson(CACHE_PATH, cache, 'cache normalize');
-          log('info', 'cache keys normalized', { n: nm });
+          if (saveJson(CACHE_PATH, cache, 'cache normalize')) log('info', 'cache keys normalized', { n: nm });
         }
       } catch (e) { log('warn', 'cache key normalize fail', String(e)); }
       // 上次清空后没等到重建就退出了（_rebuild 还烙在 cache.json 上）→ 本次接着建。
@@ -7392,7 +8875,7 @@ function main(context) {
       // 不迁移就等于「旧账全部失效 → 试满 3 次的条目又开始无限重试」（就是用户投诉的那个循环）
       try {
         const nf = typeof normalizeCacheKeys === 'function' ? normalizeCacheKeys(nameFail) : 0;
-        if (nf > 0) { saveJson(NAME_FAIL_PATH, nameFail, 'namefail normalize'); log('info', 'nameFail keys normalized', { n: nf }); }
+        if (nf > 0) { if (saveJson(NAME_FAIL_PATH, nameFail, 'namefail normalize')) log('info', 'nameFail keys normalized', { n: nf }); }
       } catch (e) { /* 迁移失败不影响主流程 */ }
       wordCache = asDict(readJson(WORD_PATH, {}));
       // P3-2：词级补翻词表里属于保英文名单的词删掉（vortex→漩涡 这类旧账：
@@ -7421,8 +8904,7 @@ function main(context) {
           wSeed++;
         }
         if (wSeed) {
-          saveJson(WORD_PATH, wordCache, 'word cache write');
-          log('info', 'word fixes seeded', { n: wSeed });
+          if (saveJson(WORD_PATH, wordCache, 'word cache write')) log('info', 'word fixes seeded', { n: wSeed });
         }
       } catch (e) { log('warn', 'word fixes seed fail', String(e)); }
       // 版本标记：升级 → 译文缓存与失败名单整体作废。
@@ -7438,7 +8920,7 @@ function main(context) {
           // 这里同样会命中 —— 那种情况下必须放 seed 进来，否则新用户一进来满屏英文。
           const hadDom = Object.keys(domCache).some((k) => k !== '_ver' && typeof domCache[k] === 'string');
           domCache = asDict({ _ver: extVer });
-          saveJson(DOM_CACHE_PATH, domCache, 'dom cache write');
+          const okDomReset = saveJson(DOM_CACHE_PATH, domCache, 'dom cache write');
           // 堵 seed 回灌（0.16.5 补刀）：seed 恢复段在**同一次启动**里紧跟在本节之后，
           // 判据是 `!skipSeed && domCount === 0`，而上面刚把 domCache 清成空 ——
           // 不写这条，包里那份 40KB 的旧页面译文会立刻被灌回来并盖上 _ver=当前版本，
@@ -7446,12 +8928,11 @@ function main(context) {
           // seedSkip() 认「seed-skip.json 的 ver === 当前版本」，写一版即视为本次已灌过。
           // 代价：升级后首启页面文本没有种子兜底，按需重翻；seed 从此只服务首次安装。
           if (hadDom) saveJson(SEED_SKIP_PATH, { ver: extVer, at: Date.now() }, 'seed skip on version reset');
-          log('info', 'dom cache reset for new version', { version: extVer, hadDom });
+          if (okDomReset) log('info', 'dom cache reset for new version', { version: extVer, hadDom });
         }
         if (extVer && failCache._ver !== extVer) {
           failCache = asDict({ _ver: extVer });
-          saveJson(FAIL_PATH, failCache, 'fail cache write');
-          log('info', 'fail cache reset for new version', { version: extVer });
+          if (saveJson(FAIL_PATH, failCache, 'fail cache write')) log('info', 'fail cache reset for new version', { version: extVer });
         }
         // 模组名缓存同样按版本作废（0.16.5）。前两条只清「页面文本」和「失败名单」，
         // cache.json 从来没被清过 —— 于是老用户升级后继续用旧规则+旧词库翻出来的译名：
@@ -7468,8 +8949,9 @@ function main(context) {
           // 既不清也不建，缓存空着没人管（界面靠 customFileName 撑着，看不出来）。
           // 所以标志跟 _ver 一起写进 cache.json，启动时读到就续。
           cache = asDict({ _ver: extVer, _rebuild: 1 });
-          saveJson(CACHE_PATH, cache, 'cache reset for new version');
-          log('info', 'cache reset for new version', { version: extVer });
+          if (saveJson(CACHE_PATH, cache, 'cache reset for new version')) {
+            log('info', 'cache reset for new version', { version: extVer });
+          }
           cacheRebuildPending = true;
         }
         // give-up 记账（nameFail.json）同样按版本作废（0.16.5）。
@@ -7480,8 +8962,7 @@ function main(context) {
         // 代价：旧困难条目在新版白试一轮（有界：再失败又重新记账退让，不会无限刷）。
         if (extVer && nameFail._ver !== extVer) {
           nameFail = asDict({ _ver: extVer });
-          saveJson(NAME_FAIL_PATH, nameFail, 'nameFail reset for new version');
-          log('info', 'nameFail reset for new version', { version: extVer });
+          if (saveJson(NAME_FAIL_PATH, nameFail, 'nameFail reset for new version')) log('info', 'nameFail reset for new version', { version: extVer });
         }
       } catch (e) { /* info.json 读不到就跳过 */ }
       // 退避状态跨重启恢复：failCache 只存失败计数、不存时间，dom-translator 的
@@ -7523,8 +9004,7 @@ function main(context) {
         if (n > 0) {
           domCache = asDict(good);
           domCache._ver = extVerOf();
-          saveJson(DOM_CACHE_PATH, domCache, 'dom cache flush');
-          log('info', 'dom cache restored from seed', { n });
+          if (saveJson(DOM_CACHE_PATH, domCache, 'dom cache flush')) log('info', 'dom cache restored from seed', { n });
         }
       }
   // 品牌被硬译的存量缓存清掉（0.16.3 续 12 那批「剑星漩涡扩展模组」旧账）：
@@ -7855,6 +9335,8 @@ function main(context) {
       // 返回值必须接住 —— false 时不能置 domStarted，否则设置页补启条件 (!domStarted)
       // 恒假，该会话 DOM 层静默死亡且无法自救。判据用 === false：undefined（老形态）
       // 按成功，防御性兼容。
+      // 自产通知副本要在 DOM 层第一次扫描前读进来（懒加载放在扫描循环里会同步读盘卡一帧）
+      ensureSelfLoaded();
       const domRes = domTranslator.startDomTranslator({
         cfg,
         cache: domCache,
@@ -7870,6 +9352,10 @@ function main(context) {
         // 采集落盘也走 saveJson：DOM 层那一侧是 `try { saveCollect() } catch(e) {}`，
         // 写失败在日志里完全看不见（审计 E5 / N4 同一类问题）。
         saveCollect: (arr) => saveJson(COLLECT_PATH, arr, 'collected'),
+        // cjk 可疑块跨会话去重：上次会话记过的指纹（重启后同一样本不再重复记，
+        // 否则 translator.log 里同一句每次启动都重记一条）。写失败在 DOM 层吞掉，不影响翻译。
+        suspectSeen: readJson(SUSPECT_SEEN_PATH, []),
+        saveSuspectSeen: (arr) => saveJson(SUSPECT_SEEN_PATH, arr, 'suspect seen save'),
         saveFail: (obj) => saveJson(FAIL_PATH, obj, 'dom fail save'),
         lastFailInit: failMtime,
         log,
@@ -7890,6 +9376,9 @@ function main(context) {
         // 不写 domCache、不受「清空缓存」与 seed-skip 影响 —— 固定 UI 词永远有稳定译文，
         // 也不用再为它们烧模型（本地 7B 会把 Nexus Mods ID 串成别的模组译文）。
         seedUiTerms: seedUiTerms(),
+        // F-023-58：自产通知文案识别。宿主把我们发的通知渲染进页面，采集层下一轮就会
+        // 把它当待翻文本采走；这张表是**我们自己**的标识，不靠宿主的容器/class 猜。
+        isSelfText: isSelfText,
       });
       const domOk = domRes !== false;
       if (!domOk) {
@@ -7929,6 +9418,8 @@ function main(context) {
       }
       // 钩子先绑：不依赖 state，也是本段最要紧的一步（绑不上 = 本会话自动翻译失效）
       if (cfg && cfg.enabled) ensureAutoHook();
+      // 看门狗：DOM 层模型掉线只会写日志，这里负责把它变成一条铃铛（F-023-48d）
+      if (cfg && cfg.enabled) startModelDownWatch();
       try {
         // 顺手把 Vortex 内部的「全部支持游戏」列表导出，供词表对账补漏（纯本地，不联网）
         const known = st.session && st.session.gameMode && st.session.gameMode.known;
@@ -7937,27 +9428,48 @@ function main(context) {
           for (const g of known) { if (g && g.id && g.name) map[g.name] = g.id; }
           // 这是诊断用的对账文件，不是包内静态资源；扩展目录在升级时会被覆盖，
           // 而且可能只读。落到数据目录，和「扩展目录只读」的纪律保持一致。
-          saveJson(path.join(DATA_DIR, 'games-available.json'), map, 'games available dump');
-          log('info', 'known games dumped', { n: Object.keys(map).length });
+          if (saveJson(path.join(DATA_DIR, 'games-available.json'), map, 'games available dump')) log('info', 'known games dumped', { n: Object.keys(map).length });
         }
         // 出厂配置是空接口地址：装完第一眼就要知道「界面中文已好，模组名还差一步」，
         // 而且要说清差的是哪一步 —— 「缺接口地址」和「有地址没模型名」修法不一样。
         const pv0 = (cfg && cfg.provider) || {};
         const missCfg = !String(pv0.baseUrl || '').trim() ? 'baseUrl'
           : (!String(pv0.model || '').trim() ? 'model' : '');
-        if (missCfg && !pendingNotice) {
-          pendingNotice = {
-            id: 'modname-zh-no-provider',
-            type: 'warning',
-            title: missCfg === 'baseUrl' ? '还没填翻译接口' : '还差一个模型名',
-            message: missCfg === 'baseUrl'
-              ? '界面已中文，模组名还翻不了（设置 → 模组名汉化）'
-              : '模型名空着（设置 → 模组名汉化）',
-          };
-          // 上面这条已经把话说清了，别让安装钩子再因同一件事补一条「汉化没有开始」
-          preGateNotified[missCfg === 'baseUrl' ? 'noprovider' : 'nomodel'] = 1;
+        let markNoProvider = false;     // 真发出去才落盘：写盘必须排在 flush 之后（见下）
+        // 与预检共用同一套 code：同一条「还没填接口」在这里和弹窗那里共用一份状态，
+        // 不会出现「弹窗说过了、启动通知又来一遍」或反过来。
+        const missCode = missCfg === 'baseUrl' ? 'noprovider' : 'nomodel';
+        if (missCfg) {
+          // 只在「这份配置还没交代过」时发这一条（F-023-45 / F-023-46）。只想要界面汉化、
+          // 从不填接口的用户，以前每次启动都收一条警告 —— 这正是 N 网评论说的「经常弹窗」。
+          // 交代过就再也不发：他那次已经看到了，之后想用自然会去设置页。
+          // 补修 A3：记账必须排在 gateState 之后。旧版先把 preGateNotifiedFp 改成当前 fp，
+          // 恰把 gateState 的清账条件（Fp !== fp）抹平 —— init 与 runStartup 回调之间改过配置时，
+          // 旧账带着新 fp 留下，后续自动路径静默。
+          if (!pendingNotice && gateState(missCode) === 'fresh') {
+            pendingNotice = {
+              id: 'modname-zh-no-provider',
+              type: 'warning',
+              title: missCfg === 'baseUrl' ? '还没填翻译接口' : '还差一个模型名',
+              message: missCfg === 'baseUrl'
+                ? '界面已中文，模组名还翻不了（设置 → 模组名汉化）'
+                : '模型名空着（设置 → 模组名汉化）',
+            };
+            markNoProvider = true;
+          }
         }
-        flushPendingNotice();          // init 阶段攒下的通知，到这里 api 已经可用
+        // init 阶段攒下的通知，到这里 api 已经可用。
+        // 标记必须落在「真发出去」之后：sendNotification 可能抛错（api 有了但方法还没挂上），
+        // 那种情况会进重试队列；先落盘就成了「标记已写、通知被丢弃」→ 用户永远收不到。
+        if (flushPendingNotice() && markNoProvider) {
+          // 补修 A3：真发出去了才记账（与 pushGateNotice / 自动路径同一判据），
+          // 不能在 gateState 前面写，也不能通知还挂在重试队列里就写。
+          preGateNotified[missCode] = 1;
+          preGateNotifiedFp = cfgFingerprint();
+          markGate(missCode);
+        } else if (markNoProvider) {
+          log('warn', 'no provider notice deferred, mark skipped');
+        }
         if (cfg && cfg.enabled) {
           // 品牌还原：必须等 api 就绪（init 段调会抛 "extension uses api in init function"，
           // 整段等于没跑——0.16.3 实测「蓬松模组管理器」一直没被还原就是这个原因）。
@@ -8023,7 +9535,19 @@ function main(context) {
           // 只在这里调得到：init 阶段 context.api 未就绪，Vortex 直接拒。
           if (cacheRebuildPending) {
             cacheRebuildPending = false;
-            if (liveStatus && liveStatus.modelDown) {
+            const pvR = (cfg && cfg.provider) || {};
+            const cfgMissing = !String(pvR.baseUrl || '').trim() || !String(pvR.model || '').trim();
+            const cfgOff = !cfg || cfg.enabled === false;
+            if (cfgOff) {
+              // 扩展被关掉时也不要重建：translateAllFresh 会在入口处发一条「模组名翻译已关闭」，
+              // 而 _rebuild 只有「跑完一轮」才会销账 → 关着的时候每次启动都弹这一条。
+              // 保留 _rebuild，重新打开后下次启动接着建。
+              log('warn', 'version rebuild skipped: disabled by user');
+            } else if (cfgMissing) {
+              // 没配接口就不必等 25 秒扫一遍模组列表、再被预检拦回去（每次启动都白跑一趟）。
+              // _rebuild 故意留在盘上：配好接口后下次启动接着建；缺什么已经由启动通知交代过。
+              log('warn', 'version rebuild skipped: provider missing');
+            } else if (liveStatus && liveStatus.modelDown) {
               // 模型挂机时不清空状态层的显示（本来就还在），只是不白烧一轮请求。
               // 落盘标志故意留着：下次带着模型启动时接着建。
               log('warn', 'version rebuild skipped: model down');
@@ -8036,7 +9560,8 @@ function main(context) {
                   lastPreflight = r;
                   if (!r || r.ok) return;
                   const d = describePreflight(r);
-                  if (d) showGateDialogOnce(d, r.code);
+                  // 启动探活也是自动触发 → 只发铃铛，不弹窗（F-023-46h）
+                  if (d) notifyGateOnce(d, r.code, '翻译');
                 })
                 .catch((e) => log('warn', 'gate dialog probe fail', String(e)));
             } else {

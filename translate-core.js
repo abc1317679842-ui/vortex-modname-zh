@@ -511,7 +511,7 @@ function spaceCjkLatin(zh, src) {
   const TAIL_JOIN = /[-_]$/;
   const known = (tok) =>
     !TAIL_JOIN.test(tok) && (toks.has(tok) || flat.indexOf(String(tok).toLowerCase()) >= 0);
-  const CJK = '[\u4e00-\u9fa5\u3400-\u4dbf]';
+  const CJK = '[\u4e00-\u9fff\u3400-\u4dbf]';
   // 两遍：先「汉字→拉丁」，再「拉丁→汉字」。上一遍插进去的空格天然隔断下一遍的邻接，
   // 所以不会在同一条边上来回加、也不会漏掉另一侧。
   const a = out.replace(new RegExp('(' + CJK + ')(' + TOK + ')', 'g'),
@@ -782,7 +782,12 @@ function extractJsonArray(s) {
  *  汉字刻意不列：中文条目本来就不需要送模型，繁体那条由 `toSimplified` 收尾。
  *  ⚠ 字符类里不许出现裸引号字符（测试沙箱 extractFn 是简易词法状态机）。
  */
-const NON_LATIN_WORD_RE = /[\u0400-\u04ff\u0370-\u03ff\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af\u0590-\u05ff\u0600-\u06ff]/;
+// 0.24 终审 T2：原来只有 7 个区块（西里尔/希腊/假名/谚文/希伯来/阿拉伯），
+// 而 dom-translator 的 NONLATIN_SCRIPT 有 13+（多出泰文、老挝、缅甸、格鲁吉亚、
+// 亚美尼亚、天城文…）。同一份判据两个回答者 → 泰文名在 needsTranslate/nothingToTranslate
+// 一路放行，到 hasWord 又被判 noop、永不送模型（T2 实测反例 `ทะเลดาว`）。
+// 现在与 dom-translator.js:89 逐字符一致；改动任一处必须同步另一处。
+const NON_LATIN_WORD_RE = /[\u0370-\u03ff\u0400-\u052f\u0530-\u058f\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0980-\u09ff\u0b80-\u0bff\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u10a0-\u10ff\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3130-\u318f\u31f0-\u31ff\uac00-\ud7af\uff66-\uff9f]/;
 
 /** 这个串里有没有「非拉丁但可译」的文字（西里尔/谚文/假名…）。 */
 function hasNonLatinWord(t) {
@@ -1353,7 +1358,7 @@ function isExtraBodyReject(body) {
   return classifyHttp400(body).fieldReject;
 }
 
-async function llmTranslate(cfg, texts, modeOverride, extraRule) {
+async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   const base = String((cfg.provider && cfg.provider.baseUrl) || '').replace(/\/+$/, '');
   const key = (cfg.provider && cfg.provider.apiKey) || '';
   const model = String((cfg.provider && cfg.provider.model) || '').trim();
@@ -1492,7 +1497,13 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   //   第一版只写 `[A-Za-z]{2,}`，于是 `Ведьмак 3 — Кровь и Вино`（西里尔）、
   //   `고해상도 텍스처 팩`（谚文）被整条判成「没内容可翻」原样返回 —— 该翻的没翻。
   //   （日文侥幸没中招，因为 `ハイポリゴン化MOD` 里带 ASCII 的 `MOD`。）
-  //   现在把这些文字区块也算「可译」：西里尔／希腊／假名／谚文／希伯来／阿拉伯。
+  //   现在把这些文字区块也算「可译」。0.24 终审 T2 把 `NON_LATIN_WORD_RE` 扩到与
+  //   `dom-translator.js` 的 `NONLATIN_SCRIPT` **逐字符一致**（19 个 range：希腊/西里尔/
+  //   亚美尼亚/希伯来/阿拉伯/天城文/孟加拉/泰米尔/泰/老挝/缅甸/格鲁吉亚/谚文 jamo+音节+兼容/
+  //   平假名/片假名含半角）。原因：原先只覆盖 7 个区块，泰文名 `ทะเลดาว` 经 `needsTranslate`
+  //   放行后到这里被判 noop —— 同一模组「一处说翻、一处说 noop」。
+  //   ⚠ 这两张表必须一起改。`hasWord` 取这份、`index.js` 的 `nothingToTranslate` 取 DOM 那份，
+  //   任一边单独漂移就复现上面那个 bug；`coverage-judge-test.js` 有逐字符一致性断言兜着。
   //   汉字刻意不列：中文条目本来就不需要送模型，繁体那条交给下面的 `passthru` 做繁→简。
   const hasWord = (t) => {
     const v = String(t == null ? '' : t)
@@ -1618,6 +1629,10 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
   // temperature，只认 max_completion_tokens —— 这两项必须整组切，只改一个照样 400。
   // 普通模型（含 gpt-5-chat）保持 0.22 的原样，空配置字节等价不受影响。
   const needsNewParams0 = reasoningModelNeedsNewParams(model);
+  // F-023-52：探活要能指定单次超时（30 秒）。不指定时是 180000，与旧行为逐字节一致 ——
+  // 只有 index.js 的探活显式传 `opts.timeoutMs` 才会变短。探活若也用 180 秒，
+  // 「先探一下服务活没活」就变成「再等三分钟」，探活本身失去意义。
+  const tmo = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : 180000;
   const postChat = async (tokens, forceDialect) => {
     // forceDialect：名字判错时用 400 报错反向纠一次（见下方 dialectFallback）
     const needsNewParams = forceDialect === undefined ? needsNewParams0 : forceDialect;
@@ -1635,7 +1650,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       coreParams.max_tokens = tokens;              // 普通模型：0.22 原样
     }
     const payload = JSON.stringify(Object.assign({}, eb || {}, coreParams));
-    let rr = await httpRequest(url, 'POST', headers, payload, 180000);
+    let rr = await httpRequest(url, 'POST', headers, payload, tmo);
     // 第十轮（用户实测：中转站偶发 502 导致整批失败）：5xx/429 退避从「最多 2 次」提到 4 次，
     // 且 5xx 用更长的间隔（1.5s / 3s / 5s / 8s）——第三方中转向上游请求偶发失败很常见，
     // 抖动几秒就恢复；以前 3 次全撞上就判死亡，用户看到「全部失败」但其实是服务端打嗝。
@@ -1645,7 +1660,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
       const ra = Number((rr.headers && (rr.headers['retry-after'] || rr.headers['Retry-After'])) || 0);
       const backoff = rr.status === 429 ? 1500 * (attempt + 1) : [1500, 3000, 5000, 8000][attempt] || 8000;
       await delay(ra > 0 ? Math.min(ra * 1000, 15000) : backoff);
-      rr = await httpRequest(url, 'POST', headers, payload, 180000);
+      rr = await httpRequest(url, 'POST', headers, payload, tmo);
     }
     return rr;
   };
@@ -1681,13 +1696,22 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     // 第六轮 P1：422（unprocessable entity，常是 body 字段/格式问题）也和 400 一样是 body 类错误，
     // 必须同一条分类链 —— 否则诊断的 422 分支硬编码"清空"而 core 没后缀，两处打架。
     const k400 = (r.status === 400 || r.status === 422) ? classifyHttp400(r.body) : null;
-    const kTag = k400 ? '[K=' + k400.kind + ']' : '';
+    // 0.24 终审 C/D/E（修3）：401/403 也一样 —— 服务商把原因写在 body 里（无渠道/额度/地区/
+    // 权限/密钥），判得出就以 [A=xxx] 随错传递，与 [K=XX] 在同一个位置。
+    // 以前这两类的 body 被整条丢掉，只剩状态码 → 诊断只能硬编码「密钥没通过验证」，
+    // 而「测试连接」走的是另一条（classifyAuthBody）能判出「上游没渠道」—— 同一条 401
+    // 两个通道两个结论，用户被引去换 key。现在两边读同一份 authKindOf。
+    const authKind = (r.status === 401 || r.status === 403) ? authKindOf(r.body) : '';
+    const kTag = k400 ? '[K=' + k400.kind + ']' : (authKind ? '[A=' + authKind + ']' : '');
     // 是否「用户 eb 字段被拒」——只有这一类才提示清空。密钥/余额/核心参数/真窗口都不提。
     const fieldReject = !!(eb && k400 && k400.fieldReject);
     // 第七轮 P2-1：body 是服务端回显、用户字段值可能带进来，里面若含同形 [K=N] 会让
     // 诊断读到假标记、把真 F 类压成 N 类。分类仍用完整原文，只有「拼给用户/诊断」的
     // 那份去掉同形标记；core 自己产的 kTag 保持原样追加在末尾。
-    const safeBody = String(r.body == null ? '' : r.body).replace(/\s*\[K=(?:KEY|BILL|C|W|F|N)\]/g, '');
+    // 0.24 反审（修5）：401/403 的 [A=xxx] 是同一类编码，回显里同样可能伪造，一起剥。
+    // 分成两条 replace 而不是并成 (?:K|A)：既有断言（f0221-err-consistency）按
+    // `replace(/\s*\[K=` 这段原文钉住「回显里的同形 K 必须被剔除」，并进去就等于删掉那条守卫。
+    const safeBody = String(r.body == null ? '' : r.body).replace(/\s*\[K=(?:KEY|BILL|C|W|F|N)\]/g, '').replace(/\s*\[A=(?:channel|quota|region|permission|key)\]/g, '');
     // 上下文超限的 400：从报错里学真实窗口并写进 probeContext 缓存（带 5 分钟有效期）。
     // 第八轮 A-1：**学窗口的唯一判据就是 kind==='W'**，不再自己看字段名。
     // 之前这里判「非 fieldReject 且非 coreParam 就学」，而 learnCtxFrom400 内部只认
@@ -1701,6 +1725,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule) {
     }
     // 第九轮：错误体截断长度分两档 —— 已分类（有 [K=]）时 200 字够诊断；
     // 未分类（N）时用户只能靠原文去搜/问客服，截到 460 字（sticky 通知可容纳）。
+    // 下游 batchErr / DOM lastErr 统一截 600：460 + "HTTP 401 "(9) + 最长 " [A=permission]"(15)
+    // = 484 < 600，保证这里的分类结论不会被下游截断切坏（补修 B1）。
     const bodyCap = (k400 && k400.kind !== 'N') ? 200 : 460;
     throw new Error('HTTP ' + r.status + ' ' + safeBody.slice(0, bodyCap) + (kTag ? ' ' + kTag : '')
       + (fieldReject ? ' [若刚填过「关思考 / 额外请求参数」，先清空该框重试]' : ''));
@@ -2711,6 +2737,27 @@ async function repairCrossGroupClash(cfg, texts, results, mode) {
   return { changed, retried };
 }
 
+// ── 网络类批失败的会话级守卫（F-023-52，2026-12-10 用户拍的流程）──
+// core 不认识 UI，也不该认识：它只负责在「整批零返回」时问一句「往哪走」，
+// 探活内容、通知文案、重发次数上限全在 index.js。
+//   · 只有**整批零返回**（超时/连接断）才走这里；「返回了但条数不对」是部分返回，不算。
+//   · 守卫返回 'retry' → 整批重发一次；'stop' → 保持 null、上层计失败；
+//     其它（含守卫自己抛错）→ 退回原来的逐条兜底，行为与旧版一致。
+let batchNetGuard = null;
+function setBatchNetGuard(fn) { batchNetGuard = (typeof fn === 'function') ? fn : null; }
+
+/** 网络类/超时（＝整批一个字节都没回来）。shape 不符属于「回来了但不对」，不算这一类。 */
+function isNetishErr(e) {
+  const m = String((e && e.message) || e);
+  // 429（限流）与 5xx（服务端临时故障）也属这一类：llmTranslate 内部已对
+  // 429/502/503/504 退避重发 4 次（见 postChat 的 attempt 循环），仍失败才抛 ——
+  // 到这里的 429/5xx 意味着内部重发已耗尽，交给守卫探活再整批重发是最后一道闸。
+  // 状态码在 llmTranslate 的 throw new Error('HTTP ' + r.status + ...) 处拼进 message，
+  // 一路原样传到本函数（translateBatch / translateConcurrently 的 catch 均不换包装
+  // 地传给 isNetishErr(e)）。400/401/403/404 不在此列：配置/密钥类错误，重发无意义。
+  return /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|network|fetch failed|HTTP (429|5\d\d)/i.test(m);
+}
+
 async function translateBatch(cfg, cache, texts, mode, splitKey) {
   const rejects = new Set();
   // 与 rejects 分开：无需翻译（专名/标识符/纯符号）不该被当输出不合规去重试
@@ -2767,13 +2814,35 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
     //   组级 shape 失败 1/15 批（6.7%），全部被下面 fallbackOne 的逐条重发救回，最终 null 0 条。
     //   → 真机需要的兜底本来就有，不用新加机制。
     let out;
-    try {
-      out = await llmTranslate(cfg, chunk, mode);
-      if (!out || out.length !== chunk.length) throw new Error('batch shape ' + (out ? out.length : 'null') + '/' + chunk.length);
-    } catch (e) {
-      batchErr = String((e && e.message) || e).slice(0, 120);
-      await fallbackOne();
-      return;
+    // F-023-52：批超时（整批零返回）不再立刻逐条磨 —— 先问守卫（探活通不通），
+    // 通了就整批重发一次，不通就收手。旧行为是「整批 180 秒 + 逐条各再等 180 秒」，
+    // 用户实测就是卡在这里几分钟没有任何动静。次数上限与文案由守卫管。
+    for (let whole = 0; ; whole++) {
+      try {
+        out = await llmTranslate(cfg, chunk, mode);
+        if (!out || out.length !== chunk.length) throw new Error('batch shape ' + (out ? out.length : 'null') + '/' + chunk.length);
+        break;
+      } catch (e) {
+        // 0.24 反审（修6 + 补修 B1）：以前截 120 字，而 401 的 body 上限是 460、[A=kind] 拼在末尾。
+        // 480 仍不够：满长 body 时 "HTTP 401 "(9) + 460 + " [A=channel]"(12) = 481，
+        // 右括号正好落在第 481 字被截掉，apiErrHint 的 \[A=...\] 匹配失败 → 退化成通用密钥文案；
+        // permission 更长（484）坏得更彻底。这里拿不到 status、也不该拆标记重拼，
+        // 所以与 translateConcurrently 的 600、DOM lastErr 的 600 统一口径，保证整条链都能装下完整标记。
+        // 显示层另有 slice(0,120)，这里只负责把分类证据完整送到诊断层。
+        batchErr = String((e && e.message) || e).slice(0, 600);
+        // typeof 防御：translateBatch 会被测试单独抽到沙箱里跑（020-fixes / stream-apply），
+        // 抽出去后模块顶层的 batchNetGuard / isNetishErr 不在作用域里。用 typeof 判存在，
+        // 抽出来跑不会抛 ReferenceError；真实环境里两个都在、照常生效。
+        if (whole === 0 && typeof batchNetGuard === 'function'
+          && typeof isNetishErr === 'function' && isNetishErr(e)) {
+          let verdict = '';
+          try { verdict = await batchNetGuard({ err: batchErr, count: chunk.length }); } catch (ge) { verdict = ''; }
+          if (verdict === 'retry') continue;   // 探活通 → 整批重发一次
+          if (verdict === 'stop') return;      // 探活不通 / 次数用完 → 保持 null，交给上层计失败
+        }
+        await fallbackOne();
+        return;
+      }
     }
     try {
       if (out && out._rejects) for (const r of out._rejects) rejects.add(r);
@@ -2817,8 +2886,9 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
       if (e && e.code === 'CTX_OVER' && g.length > 1) {
         const half = Math.ceil(g.length / 2);
         // 与上面同一个理由：两半各自吞异常，不许把另一半和整次调用一起拖下水
-        try { await run(g.slice(0, half)); } catch (e1) { batchErr = String((e1 && e1.message) || e1).slice(0, 120); }
-        try { await run(g.slice(half)); } catch (e2) { batchErr = String((e2 && e2.message) || e2).slice(0, 120); }
+        // 与上面 batchErr 同一口径（600）：劈半重发这两段也是同一条诊断链，不能各自截短丢 [A=]。
+        try { await run(g.slice(0, half)); } catch (e1) { batchErr = String((e1 && e1.message) || e1).slice(0, 600); }
+        try { await run(g.slice(half)); } catch (e2) { batchErr = String((e2 && e2.message) || e2).slice(0, 600); }
         return;
       }
     }
@@ -2876,7 +2946,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
     catch (e) { /* 贴屏回调失败不影响翻译，调用方末尾补漏循环会兜住 */ }
   };
 
-  const runGroup = async (g) => {
+  const runGroup = async (g, wholeAttempt) => {
     const chunk = g.map((i) => texts[i]);
     emit({ type: 'start', idxs: g });
     // 0.20 F-020-20（外审 O-3）：一组的 start 只发一次，end 也必须只发一次。
@@ -2964,6 +3034,20 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
         return;
       }
       lastErr = String((e && e.message) || e).slice(0, 600);
+      // F-023-52：整批零返回（超时/网络）先探活，通就整批重发一次；不通或次数用完就收手。
+      // 旧行为是「整组等 180 秒 + 逐条各再等 180 秒」—— 用户看到的就是进度条停住、按钮一直灰，
+      // 几分钟没有任何交代。重入自己而不是内联重发：内联得把 _rejects/_noop/补 null/
+      // 错位守卫/工具词守卫整套抄一遍，抄一份就多一份会漂的实现。
+      // 事件配对：内层发自己的 start/end，外层 finally 收自己的，净计数为零。
+      // typeof 防御：同 translateBatch —— runGroup 会被测试单独抽出来跑，
+      // 抽出去后模块顶层的两个标识符不在作用域里，直接引用就是 ReferenceError。
+      if (!wholeAttempt && typeof batchNetGuard === 'function'
+        && typeof isNetishErr === 'function' && isNetishErr(e)) {
+        let verdict = '';
+        try { verdict = await batchNetGuard({ err: lastErr, count: chunk.length }); } catch (ge) { verdict = ''; }
+        if (verdict === 'retry') return await runGroup(g, 1);
+        if (verdict === 'stop') return;
+      }
     } finally {
       endOnce();                                 // 与上面劈半分支共用，只发一次
     }
@@ -3067,7 +3151,26 @@ function apiErrHint(err) {
     /\bthinking\b|reasoning|enable_thinking|thinking_?[Cc]onfig|thinking_?[Bb]udget|reasoning_?effort|extra_body|extra body/i.test(s)
     || /additional propert|extra[_ ]?body|not support.{0,16}when.{0,24}(set|enabled|specified)|cannot be (enabled|used) when/i.test(s)
   ) && !/max_completion_tokens?|^\W*max_tokens/i.test(s.slice(0, 40));
-  if (/\b(organization|project|account)?_?usage_limit_exceeded\b/i.test(s) && !/credit_balance_exhausted|insufficient_quota/i.test(s)) {
+  // 0.24 终审（修3）：401/403 的真因由本文件抛错时以 [A=xxx] 带上来（authKindOf 单点判定）。
+  // 有标记就按类别给文案，**不再对这个串重新猜** —— 同一句「no available channel」两处各判
+  // 一次必然分叉，正是用户被引去换 key 的根因。标记必须排在最前：body 里常同时出现
+  // 「无渠道」和「额度字样」，先走 billing/key 分支就会盖掉更准确的结论。
+  const amAll = s.match(/\[A=(channel|quota|region|permission|key)\]/g);
+  const am = amAll && amAll.length ? amAll[amAll.length - 1].match(/\[A=(channel|quota|region|permission|key)\]/)[1] : '';
+  const AUTH_DIAG = {
+    channel: '服务商那边没有可用的渠道（不是你的密钥问题）。换一个接口地址或等服务商恢复。',
+    quota: '额度或余额用完了，去服务商后台充值。',
+    region: '这个接口在你所在的地区不可用，换一个服务商或接口地址。',
+    permission: '这个密钥没有调用该模型的权限，去服务商后台开通。',
+    key: '密钥（API Key）没通过验证。本地模型一般不用填密钥（填了就清空）；云端请检查密钥是否复制完整、有没有过期。',
+  };
+  // 0.24 反审（修5-3）：[A=] 只在**没有** [K=] 时才作数。[K=] 是 400/422 的权威结论
+  // （core 用完整 body 分类算出来的），而这条分支原本排在最前，于是
+  // 「HTTP 400 … [A=key] … [K=N]」会被判成密钥、真结论 N 被盖掉。
+  if (am && !km) {
+    diag = AUTH_DIAG[am];
+    identified = true;
+  } else if (/\b(organization|project|account)?_?usage_limit_exceeded\b/i.test(s) && !/credit_balance_exhausted|insufficient_quota/i.test(s)) {
     diag = '用量达到上限，多半是周期性额度，等下个周期会自动恢复；也可能需要在服务商后台申请提高上限。这不是本地设置问题。';
     identified = true;
   } else if (k.billing || /insufficient_quota|credit_balance_exhausted|billing_hard_limit|spend_limit_exceeded|no remaining credit|insufficient balance|account balance is not enough|余额不足|额度.{0,6}(用完|不足|耗尽)/i.test(s)) {
@@ -3100,6 +3203,26 @@ function apiErrHint(err) {
     }
   } else if (isBodyError && k.contextOver) {
     diag = '这次的内容超出模型上下文窗口。本地模型在 LM Studio 里把 Context Length 调大；或把「每批条数」调小再试。';
+    identified = true;
+  } else if (isBodyError && /supported API model names are|model\s+["'][^"']+["']\s+(?:is\s+)?not\s+support|unsupported model|unknown model|模型.{0,8}(不存在|不支持)/i.test(s)) {
+    // 2026-12-09 真机实测（DeepSeek 兼容接口）：模型名填错时服务端回
+    //   HTTP 400 {"error":{"message":"The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed xxx"}}
+    // 旧逻辑把它归到「字段被拒」，于是弹窗说「接口不认请求里的某个参数」——把用户引去删参数，
+    // 而真正原因就在同一句话里写着。这条必须在 fieldReject 之前判：服务端已经点名「是模型名」。
+    // 顺手把服务端列的模型名抄进提示，用户可以直接照抄，不用再去翻文档。
+    const m = s.match(/supported API model names are\s*([^.;；。\n]+)/i);
+    // 服务端原句是「…are A, B, but you passed C」——列表截到 but 之前，
+    // 否则会把「but you passed xxx」连同后面的 JSON 引号一起抄进提示里（2026-12-09 实测踩到）。
+    // ⚠ 注释里不要写 JSON 花括号片段：测试的 extractFn 按花括号配平抽函数，
+    //   一个落单的右花括号就会把函数提前截断（本条就是这么踩的）。
+    const list = m
+      ? m[1].split(/[,，]\s*but\b/i)[0].split(/\s+but\s+you\b/i)[0]
+        .replace(/\s+/g, ' ').replace(/[,，]\s*$/, '').trim()
+      : '';
+    diag = '「模型名」填错了：这个接口不认你填的这个名字。'
+      + (list
+        ? '它支持的模型是：' + list + '。照着改一下再点「测试连接」。'
+        : '点设置页的「测试连接」，多数接口会列出能用的模型名，照着填。');
     identified = true;
   } else if (isBodyError && k.fieldReject) {
     // 第六轮 P1：422 也走这条（与 400 同一判据），只有 F 类才提清空，与 core 后缀一致。
@@ -3156,6 +3279,8 @@ function apiErrHint(err) {
   }
   // ⑤ 展示前剔除内部 [K=XX] 标记（那是 core→诊断传递分类结论用的，不该给用户看）。
   s = s.replace(/\s*\[K=(?:KEY|BILL|C|W|F|N)\]/g, '');
+  // 与 [K=] 同理：401/403 的分类标记也是内部传递用的，不许出现在给用户看的原文里
+  s = s.replace(/\s*\[A=(?:channel|quota|region|permission|key)\]/g, '');
   // 第九轮：认不出具体原因时，原文截长一点（用户要拿去搜索/找客服），人话诊断收短；
   // 认出原因时保持原来的紧凑长度（sticky 通知里不刷屏）。
   // 注意：判「是否认出原因」不能看 diag 是否为空 —— 未分类分支也会写一句「看不出具体原因」，
@@ -3163,6 +3288,24 @@ function apiErrHint(err) {
   const limit = identified ? 200 : 360;
   const raw = s.slice(0, identified ? 90 : 220);
   return ('；' + (diag || '接口报错：') + '（原始：' + raw + '）').slice(0, limit);
+}
+
+/** 401/403 返回体 → 到底是哪一种。"" = 判不出（服务商没给原因，不许猜）。
+ *
+ *  顺序有讲究：先排除「上游无渠道」「额度」，再看地区/权限，最后才落到密钥无效 ——
+ *  「no available channel」里也可能带 key 字样，先判 key 就会把「渠道没开」说成
+ *  「你的密钥错了」。本函数是**唯一实现**：index.js 的 classifyAuthBody 只是转发，
+ *  本文件的抛错（[A=xxx]）与 apiErrHint 的文案都读同一份结论。
+ */
+function authKindOf(body) {
+  const b = String(body || '').toLowerCase();
+  if (!b) return '';
+  if (/no available channel|no available distributor|channel[^,}]{0,24}not available|无可用渠道/.test(b)) return 'channel';
+  if (/insufficient_quota|exceeded your current quota|\bquota\b|billing|balance|余额|额度/.test(b)) return 'quota';
+  if (/region|country|地区|区域/.test(b)) return 'region';
+  if (/permission|forbidden|not allowed|not supported|未开通|权限/.test(b)) return 'permission';
+  if (/invalid[^,}]{0,20}(api.?key|token)|unauthorized|incorrect api key|密钥|无效/.test(b)) return 'key';
+  return '';
 }
 
 module.exports = {
@@ -3189,6 +3332,7 @@ module.exports = {
   extraBodyFields,
   isExtraBodyReject,
   classifyHttp400,
+  authKindOf,
   apiErrHint,
   reasoningModelNeedsNewParams,
   estInputTokens,
@@ -3200,6 +3344,8 @@ module.exports = {
   shouldRetryEmpty,
   emptyProbeOf,
   llmTranslate,
+  setBatchNetGuard,
+  isNetishErr,
   libreTranslate,
   findMisaligned,
   findRepeatPadding,

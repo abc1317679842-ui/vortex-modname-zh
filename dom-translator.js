@@ -20,10 +20,10 @@
 // MutationObserver 的回调在绘制之前执行，命中本地词库的替换必须在这里**同步**完成，
 // 用户看到的直接就是中文，不会先闪一下英文。只有词库也没有的才排队等模型。
 
-const CJK = /[\u4e00-\u9fa5\u3400-\u4dbf]/;
+const CJK = /[\u4e00-\u9fff\u3400-\u4dbf]/;
 /** 同一字符集的**全局**版本：只用于数个数（String#match 需要 /g）。
  *  单独一份而不是给 CJK 加 g —— 带 g 的正则带 lastIndex，test() 会隔次失灵。 */
-const CJK_G = /[\u4e00-\u9fa5\u3400-\u4dbf]/g;
+const CJK_G = /[\u4e00-\u9fff\u3400-\u4dbf]/g;
 
 /* ── 「这块其实是英文」的判据（F-023-39b，2026-12-09 用真语料标定）───────────────
  * 用途：中英混排的块，先判它到底以谁为主。之前只看「有没有中文」于是
@@ -94,6 +94,25 @@ const NONLATIN_SCRIPT = /[\u0370-\u03ff\u0400-\u052f\u0530-\u058f\u0590-\u05ff\u
 function looksChinese(s) {
   const t = String(s == null ? '' : s);
   return CJK.test(t) && !NONLATIN_SCRIPT.test(t);
+}
+
+/** 「无需翻译」到底是哪一种。面板要把原因说出来，不许一律写成「专名/标识符」。
+ *
+ *  2026-12-10 04:49 用户拿实时队列里的一条来问：
+ *    `⊘ 连接正常（模型：deepseek-flash）  无需翻译（专名/标识符，不送模型）  1.1s`
+ *  这条根本不是专名 —— 它是我们自己的 flash 文案，中文。
+ *
+ *  三种真实来源：
+ *    term = keepSet 里的专名/品牌（Steam、VVS 这种，明确保留英文）
+ *    cjk  = 本来就是中文（不需要翻）
+ *    echo = 送去过模型，模型原样抄了回来（既不是专名也不是中文的短串）
+ *  三者都不能再笼统说成「专名/标识符」。
+ */
+function noopWhyOf(s, kept) {
+  if (kept) return 'term';
+  const t = String(s == null ? '' : s);
+  if (looksChinese(t) && !englishDominant(t)) return 'cjk';
+  return 'echo';
 }
 
 /** 这段有没有「可译文字」：≥2 个拉丁字母，或任意非拉丁文字系统的字符。
@@ -287,6 +306,18 @@ function cleanStaleCache(cache, keepSet, cjkRe) {
     // 否则下面的无中文判定会把版本戳吃掉，每次启动都判「跨版本」重清一次。
     if (k.charAt(0) === '_') continue;
     const v = cache[k];
+    // G3-②（0.24 修复轮）：「值=键」分两种，键形态可区分 ——
+    //   ① 含伪标签/占位符的序列化单元（`<i1>Steam</i1>`、`{{2}}Missing…`）：这是
+    //      noop 分支有意写的「模型判定无需翻译」标记。删了下次启动重入队重送模型
+    //      （实测每次启动 cleaned=2，白烧调用）。留着无害：lookupRaw 的 `c !== t`
+    //      判据本来就不把它当译文贴屏，enqueue 的「缓存命中即 return」正是用途。
+    //      注意它**同时**躲开下面两条删除规则（值=键 / 无中文）—— noop 标记按定义
+    //      就是纯英文原文，只豁免「值=键」会被无中文规则照杀，等于没修。
+    //   ② 纯文本的「值=键」（`Self': 'Self'`）：旧版本污染/模型照抄的脏数据，
+    //      照旧清（dom-cache-retain-test 组 B 钉死这条）。
+    // 两种形态键上可分（序列化单元必带 <iN>/{{N}}），故按形态豁免而不是全放过。
+    const isNoopMark = v === k && /<i\d+>|\{\{\d+\}\}/.test(k);
+    if (isNoopMark) continue;
     if (!v || v === k || !cjkRe.test(v)) { delete cache[k]; cleaned++; continue; }
     // P3-3：keep 表名字被硬译进缓存（Vortex→漩涡 / UE4SS→Ue4ss插件）。keep 的 key
     // 入队时就被 keepSet 拦了，缓存里存在就是旧版本污染 → 启动即清。
@@ -299,7 +330,7 @@ function startDomTranslator(opts) {
   // P2-2：拿不到 body 必须明确返回 false。以前这里静默 return undefined，
   // 调用方照置 domStarted=true，之后所有定时器都对着一个不存在的 document 跑。
   if (typeof document === 'undefined' || !document || !document.body) return false;
-  const { cfg, cache, failCache, termExact, lexicon, keepEn, translateBatch, translateConcurrently, log, save, saveCollect, saveFail } = opts;
+  const { cfg, cache, failCache, termExact, lexicon, keepEn, translateBatch, translateConcurrently, log, save, saveCollect, saveFail, saveSuspectSeen } = opts;
   // 名字闸门三件套（index.js 注入）：
   //   nameGate       这段文本是不是模组名（状态层签名表 + 同族兜底）
   //   nameTranslationOf  是名字 → 只读 cache.json 查译文（D1 单一缓存源）
@@ -314,6 +345,9 @@ function startDomTranslator(opts) {
   // F-022-31（0.22）：下载链专用查缓存。模组链的 nameTranslationOf 已不再回退扫 `dlname:`
   // 前缀键（与 findCacheByStem 口径对齐、消跨档串味），所以下载文件名贴名必须走这条。
   const dlNameCacheOf = typeof opts.dlNameCacheOf === 'function' ? opts.dlNameCacheOf : null;
+  // F-023-58：自产通知文案识别（index.js 注入的指纹表）。宿主会把我们发的通知原样
+  // 渲染进页面，这里在**入队之前**认出来并整块跳过 —— 不进队列、不送模型、不写 domCache。
+  const isSelfText = typeof opts.isSelfText === 'function' ? opts.isSelfText : null;
   // 0.18：状态层「同值异义」（名字==版本）集合，与 index.js 共用同一份判据
   const isMetadataValue = typeof opts.isMetadataValue === 'function' ? opts.isMetadataValue : null;
   // 出厂固定词/短语表（F-019-36，index.js 从 domCache.seed.json 筛出后注入）：
@@ -328,11 +362,34 @@ function startDomTranslator(opts) {
     ? opts.seedUiTerms : null;
   // 采集是跨会话累积的素材，启动时接着上次的攒，不能每次清空
   const collected = new Set(Array.isArray(opts.collected) ? opts.collected : []);
-  // 采集上限（审计 E5）：collected.json 出厂是空的、开关关着时完全静止，
-  // 但一旦有人打开采集模式，源码里原本没有任何 truncate / 上限逻辑 —— 没有刹车。
-  // 5000 条约 1 MB 文本素材，够做词表补全了。
+  // 采集上限（审计 E5 补漏，2026-12-10）：collected.json 出厂是空的、开关关着时
+  // 完全静止，但一旦打开采集模式，原本没有任何 truncate / 上限逻辑 —— 没有刹车。
+  // 且 COLLECT_MAX 只限**条数**、不限**单条长短**。
+  // 块级路径送进来的是「超长块整段」（MAX_LEN=3000 只是切片阈值、上不封顶），
+  // 一条几万字符的 changelog 会整段进表 —— 5000 条 × 几 KB = 几十 MB，而
+  // collected.json 每 4 秒**全量重写**，文件一胖写盘开销持续失控、且只增不减。
+  // 采集目的是给固定词表当素材：词表键是短固定 UI 文案（真机 collected.json
+  // 2228 条平均 23 字符、最长 589），几千字整段对词表没有匹配价值，只会挤占
+  // 短句的条数额度 —— 所以超长条目**跳过不采**（不截断：截断点落在任意字符
+  // 上会造出查不中的半句假词条，还占 Set 去重位；节点级单文本节点同样可能
+  // 整段，同一口径一起堵）。由此 collected.json 体积有可算上界：
+  // 5000 条 × ≤600 字符 ≈ 3 MB（含 JSON 引号/转义开销约 3.2 MB）。
   const COLLECT_MAX = 5000;
+  const COLLECT_MAX_LEN = 600;   // 单条采集长度上限（字符）；超长条目跳过不采
   let collectFull = false;
+  let collectLenWarned = false;  // 超长跳过只报一次 warn（与 collectFull 同风格）
+  // cjk 可疑块指纹表（跨会话去重）：cjkSuspectN 只在单进程内存里计数，进程一退就清零
+  // —— 同一可疑块每次启动都重记一条（translator.log 332 条里 `HELLDIVERS™ 绝地潜兵2`
+  // 这类样本反复出现，53 次启动 × 每会话几条）。指纹落盘到 suspect-seen.json，
+  // 重启后同一样本不再重复记；每会话另留一条汇总，诊断能力不丢（见 okUnit 内注释）。
+  const SUSPECT_SEEN_MAX = 200;
+  const suspectSeen = new Set(
+    Array.isArray(opts.suspectSeen) ? opts.suspectSeen.filter((x) => typeof x === 'string') : []
+  );
+  let suspectSeenDirty = false;
+  let suspectSeenTimer = null;
+  let suspectSuppressed = 0;
+  let suspectSummaryLogged = false;
   // 名字候选记录（noteNameCandidate 写入，unfinishedName 诊断用；有上限，防内存涨）
   const nameCandidates = new Map();
   const LATIN_NAME_RE = /[A-Za-z]/;
@@ -867,7 +924,7 @@ function startDomTranslator(opts) {
       'endorsements', 'endorsement', 'status', 'category', 'source', 'rating', 'id',
     ]));
     // 不能用 \b：中文不是 \w，「版本 」后面接空格不构成词边界（桩测试第一轮 4 红）
-    const RE = columnGuard.RE || (columnGuard.RE = /^(安装时间|启用时间|下载时间|模组大小|已点赞|版本|版号|大小|作者|日期|时间|点赞|状态|分类|来源|评分|Endorsements?|Mod size|Version|Ver\.?|Category|Author|Rating|Source|Status|Size|Date|Time)(?![A-Za-z\u4e00-\u9fa5])/i);
+    const RE = columnGuard.RE || (columnGuard.RE = /^(安装时间|启用时间|下载时间|模组大小|已点赞|版本|版号|大小|作者|日期|时间|点赞|状态|分类|来源|评分|Endorsements?|Mod size|Version|Ver\.?|Category|Author|Rating|Source|Status|Size|Date|Time)(?![A-Za-z\u4e00-\u9fff])/i);
     const CACHE = columnGuard.CACHE || (columnGuard.CACHE = new WeakMap());
     // 0.19 B：隐藏列 / colSpan 会让「第几个单元格」和「第几列」不是一回事。
     // 表头侧与数据行侧必须用同一套「可见单元格 + colSpan 展开」逻辑对齐。
@@ -1163,8 +1220,46 @@ function startDomTranslator(opts) {
 
   // F-023-39b 诊断：`has-cjk` 属 skipBenign，正常情况一个字都不写日志 ——
   // 「整段英文被当成已是中文」这种真缺陷因此线上完全隐形（这轮就是靠用户截图才发现）。
-  // 只对「拉丁字母 ≥8 却仍被判中文」的可疑块留前 5 条样本，够定位、不刷屏。
+  // 只对「拉丁字母 ≥8 却仍被判中文」的可疑块留样本，够定位、不刷屏。
+  // 跨会话去重（2026-12-10）：以前 cjkSuspectN 每会话清零，同一样本每次启动
+  // 都重记一条（translator.log 332 条里同一句反复出现）。现在指纹落
+  // suspect-seen.json，同一样本整个生命周期只记一次，每会话另留一条汇总。
   let cjkSuspectN = 0;
+
+  // FNV-1a 32bit 指纹：无依赖、短、跨进程稳定（样本 ≤70 字符，表上限 200 条，
+  // 落盘体积可忽略）。碰撞只会让两条不同样本共用一条记录 —— 最坏结果是少记一条
+  // 样本，诊断方向不变，不影响主链路。
+  function suspectFingerprint(sample) {
+    let h = 0x811c9dc5;
+    const s = String(sample == null ? '' : sample);
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return 'c' + h.toString(16);
+  }
+
+  // 指纹落盘（防抖 5 秒，与 saveCollect 的 4 秒节拍同风格）：写失败一律吞掉 ——
+  // 这是纯诊断状态，绝不许影响翻译主链路（同 saveCollect 的 catch 口径）。
+  function noteSuspectSeen(fp) {
+    if (suspectSeen.has(fp)) return false;
+    if (suspectSeen.size >= SUSPECT_SEEN_MAX) {
+      const oldest = suspectSeen.values().next().value;   // FIFO 让位：保最近的可疑块新鲜
+      if (oldest !== undefined) suspectSeen.delete(oldest);
+    }
+    suspectSeen.add(fp);
+    suspectSeenDirty = true;
+    if (saveSuspectSeen && !suspectSeenTimer) {
+      suspectSeenTimer = setTimeout(() => {
+        suspectSeenTimer = null;
+        if (!suspectSeenDirty) return;
+        suspectSeenDirty = false;
+        try { saveSuspectSeen(Array.from(suspectSeen)); } catch (e) { /* ignore */ }
+      }, 5000);
+      if (suspectSeenTimer && suspectSeenTimer.unref) suspectSeenTimer.unref();
+    }
+    return true;
+  }
 
   function okUnit(s) {
     if (!s || s.length < 2 || s.length > MAX_LEN) { unitWhy = 'size'; return false; }
@@ -1185,8 +1280,22 @@ function startDomTranslator(opts) {
       const latinN = (own.match(/[A-Za-z]/g) || []).length;
       const cjkN = (own.match(CJK_G) || []).length;
       if (latinN >= 8 && cjkSuspectN < 5) {
-        cjkSuspectN++;
-        log('info', 'cjk suspect block', { latin: latinN, cjk: cjkN, sample: own.replace(/\s+/g, ' ').slice(0, 70) });
+        const sample = own.replace(/\s+/g, ' ').slice(0, 70);
+        const fp = suspectFingerprint(sample);
+        if (suspectSeen.has(fp)) {
+          // 跨会话已记过（指纹在 suspect-seen.json 里）：不再重复刷屏，
+          // 但每会话留一条汇总 —— 「整段英文被判成已是中文」这个现象本身
+          // 仍每会话可见，诊断能力不丢（用户 2026-12-10 要求：同一个只记一次）。
+          suspectSuppressed++;
+          if (!suspectSummaryLogged) {
+            suspectSummaryLogged = true;
+            log('info', 'cjk suspect block: seen before (cross-session dedup)', { suppressed: suspectSuppressed, seen: suspectSeen.size });
+          }
+        } else {
+          cjkSuspectN++;
+          log('info', 'cjk suspect block', { latin: latinN, cjk: cjkN, sample });
+          noteSuspectSeen(fp);
+        }
       }
       unitWhy = 'has-cjk'; return false;
     }
@@ -1544,11 +1653,81 @@ function startDomTranslator(opts) {
     return false;
   }
 
+  /** 自产通知文案（F-023-58）：「这段文字是我们自己发的通知」。
+   *  判据来自 index.js 注入的指纹表（发通知前登记的原文），**不是**宿主的容器/class ——
+   *  aria-live、notifications-popover 两条都试过且都没命中（详见 isZhSkip 注释），
+   *  宿主换个版本结构就变，唯有「我们自己说过什么」这件事是确定的。
+   *  认出来后给这张卡片打 data-zh-self，之后每轮只剩一次 O(1) 的 closest。 */
+  function markSelfCard(el) {
+    let cur = el;
+    let guard = 0;
+    // 只往上爬 3 层：真机结构是 `<div 卡片><span>正文</span></div>`（2026-12-10 日志
+    // `where:["span"]`），3 层足够盖住同一张卡里的标题/动作按钮。
+    while (cur && cur.nodeType === 1 && guard < 3) {
+      try { cur.setAttribute('data-zh-self', '1'); } catch (e) { /* ignore */ }
+      const p = cur.parentElement;
+      if (!p) break;
+      // 上界 600 字：一张通知卡不会超过这个量（我们最长的通知约 300 字）。
+      // 以前写 2000 字，那样一旦父容器是「含正常正文的区域」（比如侧栏、面板整块，
+      // 一千字上下很常见），会把整片正常内容一起永久跳过 —— 这是本机制唯一可能造成
+      // 「该翻的不翻」的口子，必须收窄。
+      let big = false;
+      try { big = (p.textContent || '').length > 600 || p === document.body; } catch (e) { big = true; }
+      if (big) break;
+      cur = p;
+      guard++;
+    }
+  }
+
+  /** 段落/节点是不是自产通知文案。返回 true = 就地丢弃，绝不入队。 */
+  function selfNoticeOf(t, el) {
+    if (el && el.closest) {
+      try { if (el.closest('[data-zh-self]')) return true; } catch (e) { /* ignore */ }
+    }
+    if (!t || !isSelfText) return false;
+    let hit = false;
+    try { hit = !!isSelfText(t); } catch (e) { return false; }
+    if (hit && el && el.nodeType === 1) markSelfCard(el);
+    return hit;
+  }
+
+  /** 序列化后的整块里有没有我们自己的通知文案：先剥掉伪标签 / 占位符再判。
+   *  块级路径拿到的 src 形如 `<i1>连接正常（模型：deepseek-flash），1 条已放回…</i1>`，
+   *  直接比对会断在标签上。 */
+  function selfNoticeInSrc(src, el) {
+    if (!isSelfText) return false;
+    const plain = String(src || '').replace(/<\/?i\d+>/g, '').replace(/\{\{\d+\}\}/g, '');
+    if (!plain) return false;
+    let hit = false;
+    try { hit = !!isSelfText(plain); } catch (e) { return false; }
+    if (hit && el && el.nodeType === 1) markSelfCard(el);
+    return hit;
+  }
+
   /** 扩展自己的设置页整页跳过（防止 React 重渲染冲突把设置页搞崩），
    *  但更新日志这类内容块例外：Vortex 的 changelog 可能嵌在设置容器里，
    *  整页跳过会把更新日志一起变回英文（用户实测「更新日志又变英文了」）。 */
   function isZhSkip(el) {
-    if (!el || !el.closest || !el.closest('[data-zh-skip]')) return false;
+    if (!el || !el.closest) return false;
+    // ① 我们自己注入的一切（class 一律 vmz- 前缀）。比逐个元素打 data-zh-skip 可靠：
+    //    实时队列会不断长出新的条目，逐个补标记永远漏下一个。
+    if (el.closest('[class*="vmz-"]')) return true;
+    // ①b 我们自己认领过的自产通知卡片（F-023-58，selfNoticeOf 打的标记）
+    if (el.closest('[data-zh-self]')) return true;
+    // ② 宿主的铃铛通知层 —— 只用它自己唯一的 testid/id，**不用** aria-live / class*=toast。
+    //    为什么收窄（2026-12-10 直接搜宿主包 app.asar 得到的数字）：
+    //      · `aria-live` 出现 72 处：滑块 thumb、状态区、还有第三方可读性提取库
+    //        正是用 `querySelectorAll('[aria-live],[role="status"],output')` 找"可读内容" ——
+    //        拿它当排除条件会整片跳过本该翻译的正文。
+    //      · class 含 `toast` 出现 2352 处，含 `notification` 671 处，都是宽匹配。
+    //      · 而这个通知层只有一处：`data-testid="notifications-popover" id="notifications-popover"`。
+    //    ⚠ F-023-58 取证更正：这条**不是**我们文案的来源。宿主 `notification-pip` 只是个
+    //      size-3 圆点、不含文字，铃铛列表 `{popoverOpen && …}` 只在点开时才渲染 ——
+    //      没点开就不在 DOM 里，而日志证明我们的文案确实被采集过。所以它解释不了那条。
+    //      真正的拦截靠 ①b 的 `data-zh-self`。这条留着只是不让「点开铃铛时」把整列通知送翻，
+    //      与本轮问题无关、不承担举证责任。
+    if (el.closest('[data-testid="notifications-popover"],[id="notifications-popover"]')) return true;
+    if (!el.closest('[data-zh-skip]')) return false;
     return !el.closest('[class*="changelog"]');
   }
 
@@ -1828,9 +2007,9 @@ function startDomTranslator(opts) {
 
   /** 超长块切分：按句子切（不切断伪标签与占位符），保证每片的 <iN> 配对完整
    *  关键点：一个块往往只有一个超长文本节点，光按「标签之间」切切不开，
-   *  必须在文本内部按句末标点继续切，否则整段还是原封不动送出去（必被截断） */
-  const SENT_SPLIT = /(?<=[.!?;:])\s+/;
-
+   *  必须在文本内部按句末标点继续切，否则整段还是原封不动送出去（必被截断）
+   *  0.24 终审 A：原此处有 `const SENT_SPLIT = /(?<=[.!?;:])\s+/;`，G5-a 改成带捕获组
+   *  的 split 后就没人引用了，留着是死常量（读代码的人会以为切分还走它）。 */
   function splitUnit(src, limit) {
     const toks = parseTokens(src);
     if (!toks) return [src];
@@ -1838,7 +2017,15 @@ function startDomTranslator(opts) {
     const fine = [];
     for (const tk of toks) {
       if (tk.k !== 't' || tk.v.length <= limit) { fine.push(tk); continue; }
-      const sents = String(tk.v).split(SENT_SPLIT).filter((x) => x !== '');
+      // G5-a（0.24）：split 的分隔符是 \s+，空白会被直接丢掉；回填侧 join('')
+      // 拼回时句子之间的空格就没了（"A. B" → "A.B"，3882 字 changelog 30 段全粘成一坨）。
+      // 改成带捕获组的切法，把分隔空白合并回前一片，保住原文空白。
+      const sents = [];
+      for (const part of String(tk.v).split(/(?<=[.!?;:])(\s+)/)) {
+        if (!part) continue;
+        if (/^\s+$/.test(part) && sents.length) sents[sents.length - 1] += part;
+        else sents.push(part);
+      }
       for (const s of sents) {
         if (s.length <= limit) { fine.push({ k: 't', v: s }); continue; }
         // 一句话本身还超长（没有标点）：按空格硬切
@@ -1882,7 +2069,7 @@ function startDomTranslator(opts) {
   /** 伪标签序列结构是否未稳（`<i1>a</i2>` 这种 id 不配对的）。
    *  只比「开闭数量相等」的旧版会放行它，而回填时 restore() 按 id 取槽位 ——
    *  id 一错，整块内容就串到另一段上（P3-d）。 */
-  function unstableSentence(s) {
+  function unstableSentence(s, slots) {
     const re = /<(\/?)(i\d+)>/g;
     const stack = [];
     let m;
@@ -1895,14 +2082,38 @@ function startDomTranslator(opts) {
         stack.push(id);
       }
     }
-    return stack.length > 0;
+    if (stack.length > 0) return true;
+    // G5-b（0.24）：配对顺序对了还不够 —— 译文用的 id 必须都在原文槽位里，
+    // 且每个 id 的开放次数不得超过原文可用次数（原文一个 <i1>，译文写两个
+    // <i1> 也能过旧检查，回填时槽位错位、两块内容缝在一起）。slots 不传时
+    // 保持旧行为（向后兼容）。
+    if (Array.isArray(slots) && slots.length) {
+      const avail = new Map();
+      for (const sl of slots) {
+        if (sl && sl.id != null) avail.set(sl.id, (avail.get(sl.id) || 0) + 1);
+      }
+      const used = new Map();
+      re.lastIndex = 0;
+      while ((m = re.exec(String(s == null ? '' : s)))) {
+        if (m[1] === '') used.set(m[2], (used.get(m[2]) || 0) + 1);
+      }
+      for (const [id, n] of used) {
+        if (!avail.has(id) || n > avail.get(id)) return true;
+      }
+    }
+    return false;
   }
 
   function applyUnit(el, zh, map, slots, gate) {
     if (!zh || zh === (el.textContent || '')) return false;
     // 译文里的伪标签 id 必须配对：<i1>a</i2> 回填会把槽位错到另一段，
     // 宁可不贴（保持英文），也不能把两块内容缝在一起
-    if (/<i\d+>|<\/i\d+>/.test(zh) && unstableSentence(zh)) return false;
+    // G5 复核 B 补：拒绝时以前不记 noteSkip，用户在界面上看到一块英文，
+    // 日志里查不到任何原因（只看到后续的降级记录）。补一条，reason 用 'unstable'。
+    if (/<i\d+>|<\/i\d+>/.test(zh) && unstableSentence(zh, slots)) {
+      noteSkip('block', 'unstable', zh, el);
+      return false;
+    }
     // 熔断收口到 applyUnit 入口（审计 P0-1）：pattern / longblock / pending 三个
     // 「直通」调用点以前各自绕开熔断，React 高频重渲染下照样能自持循环。
     if (gate && !coolIfPingPong(el, gate.key, gate.kind)) return false;
@@ -2003,6 +2214,36 @@ function startDomTranslator(opts) {
     live.queued = queue.size;
   }
 
+  /** 块级素材采集（采集模式）：块级整块送翻的原文也要进 collected.json。
+   *  节点级只采得到单文本节点的碎句，整句/整段这类最重要的素材以前一条都进不了表。
+   *  采**剥掉伪标签/占位符后的纯文本**而不是 src：固定词库存的是纯文本原文
+   *  （lookup 查词库前就是这么剥的），带 <i1>/{{2}} 的串没法直接当词表键；
+   *  归一化与 normText 同口径（去零宽 + 空白折叠 + trim），单文本节点的块
+   *  plain 后 ≈ 节点级的 t，两边素材在 Set 里天然归一，不重复占 COLLECT_MAX 额度。
+   *  与节点级同开关（cfg.collectMode）、同上限（COLLECT_MAX / COLLECT_MAX_LEN）、
+   *  同一张表，只加不改。长度口径与节点级一致：单条超 COLLECT_MAX_LEN 跳过
+   *  不采（超长整段对词表没有价值，见 collectBlockPlain 内的闸门注释）。
+   *  只在「确定要整块送翻」的路径上调用 —— 噪声/保留英文/文件名/自产通知等
+   *  noteSkip 早退分支一律不采（那些不是待翻素材）。 */
+  function collectBlockPlain(src) {
+    if (!cfg.collectMode) return;
+    const plain = normText(src.replace(/<\/?i\d+>/g, ' ').replace(/\{\{\d+\}\}/g, ' '));
+    if (!plain) return;
+    // 单条长度闸门（审计 E5 补漏）：整段素材超长就跳过 —— 词表要的是短固定
+    // 文案，几千字整段对词表没有匹配价值，只会挤占短句的条数额度、把
+    // collected.json 撑大（每 4 秒全量重写）。不截断：截断点落在任意字符上
+    // 会造出查不中的半句假词条。
+    if (plain.length > COLLECT_MAX_LEN) {
+      if (!collectLenWarned) { collectLenWarned = true; log('warn', 'collect entry too long, skipped', { len: plain.length, max: COLLECT_MAX_LEN }); }
+      return;
+    }
+    if (collected.size >= COLLECT_MAX) {
+      if (!collectFull) { collectFull = true; log('warn', 'collect limit reached', { max: COLLECT_MAX }); }
+      return;
+    }
+    collected.add(plain);
+  }
+
   /** 段落单元处理（同步命中即换；否则入队）
    *  返回 true=已替换 / false=已入队或无需处理 / 'nodelevel'=这块不适合整块翻，请按文本节点处理 */
   const seenText = new WeakMap();   // el -> 上次处理时的 textContent 全文，用来跳过没变化的块
@@ -2032,6 +2273,10 @@ function startDomTranslator(opts) {
     // 多行 PRE/CODE（review4-M3）：整块折叠会把换行全吃掉，代码块直接变一行天书，
     // 根本不送翻 —— 走到这的 PRE 只可能是 walk 层没拦住的边角（如被 span 包住的 PRE）
     if (RAW_TAGS.has(el.tagName)) { noteSkip('block', 'rawtag', el.textContent, el); return false; }
+    // F-023-58：已认领的块（自产通知的 data-zh-self、我们自己的 vmz-、host 打的 data-zh-skip）
+    // 整块不进模型。要挡的是「同块里的兄弟文本触发块级翻译，把我们的通知文案一起串进 unit」
+    // —— 只在文本节点上拦是不够的，块级序列化会绕过去。
+    if (isZhSkip(el)) { noteSkip('block', 'zhskip', el.textContent, el); return false; }
     if (el.getAttribute('data-zh-block') === '1') {
       // React 重渲染会把内容还原成英文，但标记还留着 → 会永久卡英文，这里摘掉重来
       const cur = el.textContent || '';
@@ -2053,6 +2298,11 @@ function startDomTranslator(opts) {
 
     const { src, map, slots } = serialize(el);
     if (!src) { noteSkip('block', 'empty', '', el); return false; }
+    // F-023-58：整块就是我们的通知文案 —— 真机序列化形态是 `<i1>连接正常（模型：…</i1>`
+    // （translator.log 20:46:04 dom half candidates 里就是这一条）。必须在**切片/入队之前**挡：
+    // 同一块里排在前面的兄弟文本（勾号、动作按钮）会先触发块级翻译，把我们的文案
+    // 串进 unit 一起送模型 —— 只在文本节点上拦，块级这一步绕得过去。
+    if (selfNoticeInSrc(src, el)) { noteSkip('block', 'self-notice', src, el); return false; }
 
     // 压缩包文件名整块（下载页行）：退回节点级，由 handleFileNameNode 剥尾贴名（零模型）。
     // 整块送模型既烧调用，还会让模型去「翻译」时间戳和 hash。
@@ -2162,6 +2412,8 @@ function startDomTranslator(opts) {
     // （pattern 检查已前移至 okUnit 之前 —— 见上方注释，2026-10-26）
 
     if (!canBlockReplace(el)) { noteSkip('block', 'degrade:unsafe', src, el); return 'nodelevel'; }    // 危险块交给节点级
+    // 块级素材采集：到这里所有闸门都过了，确定要整块送翻 —— 原文进素材表（与节点级同表同上限）
+    collectBlockPlain(src);
     enqueue(src, el);
     return false;
   }
@@ -2176,6 +2428,8 @@ function startDomTranslator(opts) {
     if (!/[A-Za-z]{2,}/.test(plain)) { noteSkip('block', 'long:no-letters', src, el); return false; }
     const parts = splitUnit(src, PART_LEN);
     if (parts.length < 2) { noteSkip('block', 'long:no-split', src, el); return false; }
+    // 长块素材采集：切片是碎句，整段才是词表要的 —— 采整块原文，不采切片
+    collectBlockPlain(src);
     let all = true;
     const got = [];
     for (const p of parts) {
@@ -2371,8 +2625,14 @@ function startDomTranslator(opts) {
     // 采集是 Set，天然去重，但**没有上限**：开着采集模式长期挂机，
     // collected 会一直涨到几 MB（审计 E5）。到了上限就停采，只报一次，
     // 不静默也不报错——素材够用了，再攒下去只是把 collected.json 撑爆。
+    // 单条长度闸门（审计 E5 补漏，与块级 collectBlockPlain 同口径）：一个文本
+    // 节点也可能是一整段 changelog（超长原文），同样跳过不采 —— 词表要的是
+    // 短固定文案，超长整段没有匹配价值，还把 collected.json 撑大（每 4 秒
+    // 全量重写）。不截断：半句假词条查不中、还占 Set 去重位。
     if (cfg.collectMode) {
-      if (collected.size >= COLLECT_MAX) {
+      if (t.length > COLLECT_MAX_LEN) {
+        if (!collectLenWarned) { collectLenWarned = true; log('warn', 'collect entry too long, skipped', { len: t.length, max: COLLECT_MAX_LEN }); }
+      } else if (collected.size >= COLLECT_MAX) {
         if (!collectFull) { collectFull = true; log('warn', 'collect limit reached', { max: COLLECT_MAX }); }
       } else {
         collected.add(t);
@@ -2404,7 +2664,7 @@ function startDomTranslator(opts) {
     const s = String(t == null ? '' : t).trim();
     if (!s || s.length > 40) return false;
     if (/\s/.test(s)) return false;
-    if (/[\u4e00-\u9fa5]/.test(s)) return false;
+    if (/[\u4e00-\u9fff]/.test(s)) return false;
     return /^[A-Za-z0-9_.\-]{2,40}$/.test(s);
   }
 
@@ -2464,7 +2724,15 @@ function startDomTranslator(opts) {
     // 文本的直爹就是 PRE/CODE（review4-M3）：折叠即丢换行，根本不送翻
     if (RAW_TAGS.has(el0.tagName)) { noteSkip('text', 'rawtag', t, el0); return false; }
     if (isZhSkip(el0)) { noteSkip('text', 'zhskip', t, el0); return false; }
-    if (keepSet.has(t)) {
+    // F-023-58：我们自己发的通知文案。必须排在**所有**入队分支之前（块级 queue.add /
+    // 节点级 processNode 都在后面），否则它会被当正文送翻 —— 就是 20:26:52 那条
+    // noop sample="连接正常（模型：deepseek-flash）…" 的来源。
+    if (selfNoticeOf(t, el0)) { noteSkip('text', 'self-notice', t, el0); return false; }
+    // B2：归一口径三条路径要一致 —— 块级（processBlock）与属性（handleAttrs）都查
+    // keepSet.has(x) || keepSet.has(normText(x))，只有这里只查字面值 t（仅 trim，
+    // 不去零宽/不折叠空白）。词表里带零宽或多空白的条目在块级被跳过、文本节点却被送翻。
+    // 复用同文件同一份 normText()，不另写归一化。
+    if (keepSet.has(t) || keepSet.has(normText(t))) {
       try { el0.setAttribute('data-zh-key', '1'); } catch (e) { /* ignore */ }
       noteSkip('text', 'keep', t, el0);
       return false;
@@ -2608,6 +2876,8 @@ function startDomTranslator(opts) {
         if (!raw) continue;
         const t = raw.trim();
         if (!t) continue;
+        // F-023-58：自产通知文案（标题/正文）同样会出现在 title / aria-label 上
+        if (selfNoticeOf(t, el)) { noteSkip('attr', 'self-notice', t, el); continue; }
         if (t.length > MAX_LEN) { noteSkip('attr', 'toolong', t, el); continue; }
         // 名字分支：模组名只贴 cache.json 译文（D1），没有就不动、不送模型
         const zn = namePasteOf(t);
@@ -2616,6 +2886,11 @@ function startDomTranslator(opts) {
           else noteSkip('attr', 'pingpong', t, el);
           continue;
         }
+        // G5-c（0.24）：用户「保留英文」词表在属性路径上漏查 —— title / aria-label
+        // 上挂着 keepSet 里的词照样被送翻。照抄块级 :2163 的归一口径（normText）。
+        // typeof 守卫：audit-fix-test 的沙箱只注入部分依赖，未注入时跳过这道检查，
+        // 真实模块里 keepSet 恒在，行为不受影响。
+        if (typeof keepSet !== 'undefined' && (keepSet.has(t) || keepSet.has(normText(t)))) { noteSkip('attr', 'keep-en', t, el); continue; }
         const hit = lookup(t);
         if (hit) {
           // 词库命中但被熔断：就地停手，绝不掉进下面的入队分支（审计 ④）——
@@ -2879,7 +3154,12 @@ function startDomTranslator(opts) {
         for (const n of res._noop) {
           const lab = labelOf(n);
           for (const it of live.recent) {
-            if (it && it.text === lab && !it.noop) { it.noop = true; it.ok = true; break; }
+            if (it && it.text === lab && !it.noop) {
+              it.noop = true; it.ok = true;
+              // 把「为什么没翻」一起记下来，面板照实说（F-023-57）。
+              it.why = noopWhyOf(n, keepSet && keepSet.has ? keepSet.has(n) : false);
+              break;
+            }
           }
         }
       }
@@ -2898,7 +3178,13 @@ function startDomTranslator(opts) {
       if (ap > 0) log('info', 'unit applied', { n: ap });
       // 用户 2026-12-08 21:41：失败列表只有红叉，看不出是内容问题还是服务端打嗝。
       // 把本批真因挂到 live.lastErr（只存一句人话，由面板渲染时显示在失败区上方）。
-      live.lastErr = (failedN > 0 && res && res.__err) ? String(res.__err).slice(0, 160) : '';
+      // B1：DOM 批量链以前截 160 字，而 401 的错误体上限 460、[A=kind] 五分类标记拼在末尾 ——
+      // 标记必被截掉，面板 apiErrHint 读不到 → 五分类退化成通用「密钥没通过验证」。
+      // 480 仍不够：满长 channel 的整串是 481 字、permission 是 484 字，右括号会被切掉。
+      // 与 translateBatch 的 batchErr、translateConcurrently 的 lastErr 统一为 600：
+      // 同一条链只留一个存储口径，标记必须完整送到诊断层。
+      // 显示层已有 apiErrHint(...).slice(0,120)，这里不必再压短（存储层要留全标记）。
+      live.lastErr = (failedN > 0 && res && res.__err) ? String(res.__err).slice(0, 600) : '';
       log('info', 'dom batch', { ok, refused, pending: queue.size, groups: live.per });
     } catch (e) {
       log('warn', 'dom flush failed', String(e).slice(0, 140));
@@ -3180,4 +3466,4 @@ function startDomTranslator(opts) {
 }
 
 // fileStemOf 导出：index.js 的 fileBaseName 已改为调它（同一判据只允许一份实现）。
-module.exports = { startDomTranslator, RETRY_MAX, fileStemOf };
+module.exports = { startDomTranslator, RETRY_MAX, fileStemOf, NONLATIN_SCRIPT, looksChinese, hasLetters };
