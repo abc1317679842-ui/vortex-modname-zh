@@ -4,7 +4,7 @@
 const http = require('http');
 const https = require('https');
 
-function httpRequest(urlStr, method, headers, bodyStr, timeoutMs) {
+function httpRequest(urlStr, method, headers, bodyStr, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     let u;
     try {
@@ -19,12 +19,20 @@ function httpRequest(urlStr, method, headers, bodyStr, timeoutMs) {
       path: (u.pathname || '/') + (u.search || ''),
       method: method,
       headers: Object.assign({ Accept: 'application/json' }, headers || {}),
+      signal,
     };
     const req = lib.request(opts, (res) => {
       let data = '';
+      const interrupted = () => reject(new Error('ECONNRESET: HTTP response ended before the body was complete'));
       res.setEncoding('utf8');
       res.on('data', (c) => { data += c; });
-      res.on('end', () => resolve({ status: res.statusCode, body: data, headers: res.headers }));
+      res.once('aborted', interrupted);
+      res.once('error', reject);
+      res.once('close', () => { if (!res.complete) interrupted(); });
+      res.once('end', () => {
+        if (!res.complete) interrupted();
+        else resolve({ status: res.statusCode, body: data, headers: res.headers });
+      });
     });
     req.setTimeout(timeoutMs || 120000, () => req.destroy(new Error('timeout')));
     req.on('error', reject);
@@ -97,8 +105,8 @@ function applyTerms(text, terms, direction) {
     const re = new RegExp(escapeRegExp(t.en), termIsAllCaps(t.en) ? 'g' : 'gi');
     // 已遮罩的段不再参与匹配：长词先遮出 『Faster HDT-SMP』 后，短词 HDT-SMP
     // 又会切进去变成 『Faster 『HDT-SMP』』（嵌套遮罩，还原必错）。
-    return String(text).split(/(『[^』]*』)/g).map((seg) => {
-      if (/^『[^』]*』$/.test(seg)) return seg;
+    return String(text).split(/(『[^』]*』|\{\{P\d+\}\})/g).map((seg) => {
+      if (/^(?:『[^』]*』|\{\{P\d+\}\})$/.test(seg)) return seg;
       return seg.replace(re, (hit, offset, whole) => {
         // 左边界：左侧紧贴字母或数字就不是词边界，不能遮。
         // 以前只查右侧，于是「目标词正好落在 token 尾部」时必然腰斩：
@@ -237,11 +245,12 @@ function normalizeCase(t) {
  *  ③ 混合大小写串整体不动（VAXIS_Blood_Physics_v1.5 原样保留）。 */
 function normalizeCaseKeepMasks(t) {
   const s = String(t == null ? '' : t);
-  const bare = s.replace(/『[^』]*』/g, '');
+  const masks = /『[^』]*』|\{\{P\d+\}\}/g;
+  const bare = s.replace(masks, '');
   const letters = bare.replace(/[^A-Za-z]/g, '');
   if (letters.length < 3 || letters !== letters.toUpperCase()) return s;
-  return s.split(/(『[^』]*』)/g)
-    .map((seg) => (/^『[^』]*』$/.test(seg) ? seg : normalizeCase(seg)))
+  return s.split(/(『[^』]*』|\{\{P\d+\}\})/g)
+    .map((seg) => (/^(?:『[^』]*』|\{\{P\d+\}\})$/.test(seg) ? seg : normalizeCase(seg)))
     .join('');
 }
 
@@ -366,16 +375,17 @@ const PATH_GAME_ALIASES = [
 // table 系列曾漏，[table]…[/table] 整值会被剥壳门吃掉标签本尊。
 const BB_HEAD = 'b|i|u|s|url|img|quote|spoiler|list|\\*|color|size|font|center|code|table|tr|td|th|h[1-6]';
 
-function protectPaths(text, box) {
+function protectPaths(text, box, pool) {
   let s = String(text);
   // F-020-23（v4 审计 §8.2）：源文本**自带** `{{P1}}` 这类字面量时不能再用同号占位符。
   // 实锤：`has {{P1}} and C:\a\b.txt` → protect 成 `has {{P1}} and {{P1}}`，还原时
   // 两处都被换成路径 → **用户原文被静默篡改**，而且所有守卫都看不出来（占位符数量对得上、
   // 还原后也没有残留）。先把源里已占用的编号记下来，生成时跳过。
-  const taken = new Set(s.match(/\{\{P\d+\}\}/g) || []);
+  const taken = pool ? pool.taken : new Set(s.match(/\{\{P\d+\}\}/g) || []);
+  const ids = pool || box;
   const put = (frag) => {
-    let k = '{{P' + (box.seq++) + '}}';
-    while (taken.has(k)) k = '{{P' + (box.seq++) + '}}';
+    let k = '{{P' + (ids.seq++) + '}}';
+    while (taken.has(k)) k = '{{P' + (ids.seq++) + '}}';
     box.map.set(k, frag);
     return k;
   };
@@ -384,6 +394,9 @@ function protectPaths(text, box) {
   // 换成占位符最稳：模型只需原样搬占位符，不可能写坏标签。
   s = s.replace(/\[\/?(?:b|i|u|s|url|img|quote|spoiler|list|\*|color|size|font|center|code|table|tr|td|th|h[1-6])(?:=[^\]]{0,64})?\]/gi,
     (m) => put(m));
+  // 引号中的绝对路径包含空格时也要作为一段保留。
+  s = s.replace(/"([A-Za-z]:[\\/][^"\r\n<>|*?{}]+)"|'([A-Za-z]:[\\/][^'\r\n<>|*?{}]+)'/g,
+    (match, doubleQuoted, singleQuoted) => match[0] + put(doubleQuoted || singleQuoted) + match[0]);
   // 盘符路径 C:\Users\...\x.log
   // ⚠ 字符类里排除 `{}` 是**必须的**（F-020-22 / v4 审计 §8.1）：上一步刚把 BBCode
   // 换成 `{{P2}}`，不排除就会把紧贴路径的占位符一起吞进路径值里 —— 实测
@@ -395,6 +408,11 @@ function protectPaths(text, box) {
   // 不排除就把占位符吞掉。这是 Nexus 描述里最常见的写法，命中后该条**永远翻不出来**
   // （占位符缺失 → 1242 的 box 校验打回 → 界面一直英文），不是偶发。
   s = s.replace(/https?:\/\/[^\s"'<>）)】{}]+/g, (m) => put(m));
+  // 正斜杠盘符路径也有明确边界。URL 已被隔离，避免把网址中的冒号识别成盘符。
+  // 中间目录允许空格，但句号、连接词、日期和分数前的空格结束路径。
+  // 末段含空格时只延伸到带扩展名的文件，任意长目录名仍可用引号明确边界。
+  s = s.replace(/(?<![A-Za-z0-9_])[A-Za-z]:\/(?!\/)(?:[^\s\/:"'<>|*?{},;，。；]+(?:(?<!\.) +(?!\(?\b(?:and|or|then|before|after|to|from|in|for|with|at|as|see|on|into|until|use|check)\b|\d+\/)[^\s\/:"'<>|*?{},;，。；]+)*\/)*[^\s\/:"'<>|*?{}）)】,;，。；]*(?:(?<![./]) +[\w-]+\.[a-z0-9]{1,8}\b)?/gi,
+    m => m.endsWith('.') && m.length > 3 ? put(m.slice(0, -1)) + '.' : put(m));
   // 游戏名紧贴在路径分隔符前：The Witcher 3\mods\xxx
   for (const a of PATH_GAME_ALIASES) {
     const re = new RegExp(escapeRegExp(a) + '(?=\\s*[\\\\/])', 'g');
@@ -402,6 +420,9 @@ function protectPaths(text, box) {
   }
   // 无空格的路径片段 x\y\z\（正斜杠不碰：and/or、3/4 这类误伤概率高）
   s = s.replace(/[A-Za-z0-9_.\-]+(?:\\[A-Za-z0-9_.\-]*)+\\?/g, (m) => put(m));
+  // 教程里的独立字面转义也是需要逐字复制的内容，不能被模型多转义一层。
+  s = s.replace(/(^|[^A-Za-z0-9_\\])((?:\\+[nrt](?![A-Za-z0-9_]))+)/g,
+    (_m, prefix, escape) => prefix + put(escape));
   return s;
 }
 
@@ -410,6 +431,23 @@ function restorePaths(s, box) {
   if (!box || !box.map.size) return t;
   for (const [k, v] of box.map) t = t.split(k).join(v);
   return t;
+}
+
+function restoreLiteralNewlines(text, source) {
+  // 只恢复原文可逐组确认的换行，保留含字面转义、代码或混合换行的输入。
+  if (!/[\r\n]/.test(source) || /[\r\n]/.test(text) || !/\\n/.test(text)) return text;
+  const codeLike = /`|<\/?(?:pre|code|script)\b|\[\/?code\b|(?:^|\r?\n)(?:\t| {4})|\{\s*"[^"\r\n]+"\s*:/i;
+  if (/\\[nrt]/.test(source) || codeLike.test(source) || codeLike.test(text)
+    || /[A-Za-z]:\\|\\n[a-z]/.test(text)) return text;
+  const escapedBreak = /(?:(?:\\r)?\\n)+/g;
+  const escapedRuns = text.match(escapedBreak) || [];
+  const sourceRuns = source.match(/[\r\n]+/g) || [];
+  const stripped = text.replace(escapedBreak, '\n');
+  if (/\\(?:\n|[nrt])/.test(stripped) || /^\s|\s$/.test(source) || /^\n|\n$/.test(stripped)) return text;
+  if (escapedRuns.length !== sourceRuns.length || escapedRuns.some((run, i) =>
+    run.match(/\\n/g).length !== (sourceRuns[i].match(/\r\n|\r|\n/g) || []).length)) return text;
+  let i = 0;
+  return text.replace(escapedBreak, () => sourceRuns[i++]);
 }
 
 /**
@@ -517,7 +555,7 @@ function spaceCjkLatin(zh, src) {
   const a = out.replace(new RegExp('(' + CJK + ')(' + TOK + ')', 'g'),
     (hit, cjk, tok) => (known(tok) ? cjk + ' ' + tok : hit));
   return a.replace(new RegExp('(' + TOK + ')(' + CJK + ')', 'g'),
-    (hit, tok, cjk) => (known(tok) ? tok + ' ' + cjk : hit));
+    (hit, tok, cjk, offset, whole) => (whole[offset - 1] !== '\\' && known(tok) ? tok + ' ' + cjk : hit));
 }
 
 function repairStruct(s, orig) {  // F-022-35（0.22）：FAM/ISOPEN/ISMASK 原来只认直角引号 `「」『』` 与半角 `"`，
@@ -814,8 +852,18 @@ function looksMetaText(raw, src) {
   const r = String(raw == null ? '' : raw);
   const s = String(src == null ? '' : src);
   if (r === s) return false;
+  // JSON 文档也可能收到拒答或模型复述输出约束。仅在源文确有相应含义时放行。
+  if (/JSON/i.test(r)) {
+    if (/(?:无法|不能|没法|拒绝)\s*(?:提供|返回|输出|生成|翻译).{0,12}JSON/i.test(r)
+      && !/\b(?:cannot|can't|unable|refuse|failed|couldn't|could not)\b/i.test(s)) return true;
+    if (/(?:只|仅)(?:能|需)?\s*(?:返回|输出).{0,12}JSON/i.test(r)
+      && !/\b(?:only|just|solely)\b/i.test(s)) return true;
+    if (/(?:不要|无需|禁止|别|不得)(?:添加|加上?)?(?:任何|其他|额外)?(?:解释|说明|内容)/.test(r)
+      && !/\b(?:no|not|without|don't|never)\b/i.test(s)) return true;
+  }
   // ① 说明文字专属措辞
-  if (/不是\s*JSON|JSON\s*数组|返回的?(?:是)?\s*JSON/i.test(r)) return true;
+  if (/不是\s*JSON|JSON\s*数组|返回的?(?:是)?\s*JSON/i.test(r)
+    && (!/\bJSON\b/i.test(s) || /(?:请|应该|必须|要求|只需|只能|需要).{0,12}(?:返回|输出).{0,8}JSON/i.test(r) && !/\b(?:return|output)\b/i.test(s))) return true;
   // ② 拒答话术：AI 自指 + 拒绝动词必须同现
   if (/(?:作为|身为)\s*(?:一个|一名)?\s*(?:AI|人工智能|语言模型|智能助手|大模型)[^。！？\n]{0,24}(?:无法|不能|不可以|不便|不会|拒绝|没法)/i.test(r)) return true;
   if (/(?:我|本模型|模型)\s*(?:无法|不能|不可以|没法)\s*(?:翻译|完成|处理|回答|协助|提供)/.test(r)) return true;
@@ -1001,7 +1049,7 @@ function endpointProfileOf(base) {
 let ctxCache = { key: '', ctx: 0, at: 0, learned: false };
 const CTX_TTL_MS = 60000;          // 探测值的有效期
 const CTX_LEARNED_TTL_MS = 300000; // 从服务端 400 学到的值的有效期（长一些，避免每 60 秒重新撞同一堵墙）
-async function probeContext(base, key, model) {
+async function probeContext(base, key, model, signal) {
   const k = String(base) + '|' + String(model);
   const ttl = ctxCache.learned ? CTX_LEARNED_TTL_MS : CTX_TTL_MS;
   if (ctxCache.key === k && Date.now() - ctxCache.at < ttl) return ctxCache.ctx;
@@ -1010,7 +1058,7 @@ async function probeContext(base, key, model) {
   const auth = key ? { Authorization: 'Bearer ' + key } : {};
   const getJson = async (url, ms) => {
     try {
-      const r = await httpRequest(url, 'GET', auth, null, ms);
+      const r = await httpRequest(url, 'GET', auth, null, ms, signal);
       if (r.status >= 200 && r.status < 300) return JSON.parse(r.body);
     } catch (e) { /* 端点不存在 / 超时 → 当作这家没有 */ }
     return null;
@@ -1026,6 +1074,7 @@ async function probeContext(base, key, model) {
     getJson(root + '/props', 4000),
     getJson(String(base).replace(/\/+$/, '') + '/models', 6000),
   ]);
+  if (signal && signal.aborted) throw signal.reason || new Error('Translation aborted');
 
   let ctx = 0;
   // ① LM Studio：loaded 优先于 max（模型 262144 但只加载 8192 是常态）
@@ -1359,6 +1408,11 @@ function isExtraBodyReject(body) {
 }
 
 async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
+  const signal = cfg.runtimeSignal;
+  const ensureActive = () => {
+    if (signal && signal.aborted) throw signal.reason || new Error('Translation aborted');
+  };
+  ensureActive();
   const base = String((cfg.provider && cfg.provider.baseUrl) || '').replace(/\/+$/, '');
   const key = (cfg.provider && cfg.provider.apiKey) || '';
   const model = String((cfg.provider && cfg.provider.model) || '').trim();
@@ -1393,7 +1447,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     texts.forEach((t, i) => {
       if (wholeBrand(t)) kept.set(i, t); else { rest.push(t); restPos.push(i); }
     });
-    const out = await llmTranslate(cfg, rest, mode0);
+    const out = await llmTranslate(cfg, rest, mode0, extraRule, opts);
     const merged = texts.slice();
     restPos.forEach((orig, j) => { merged[orig] = out[j]; });
     try { merged._rejects = out._rejects || new Set(); } catch (e) { /* ignore */ }
@@ -1466,9 +1520,14 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   const maskTerms = (mode === 'mod')
     ? mergeToolTerms(terms)
     : terms.filter((t) => t.brand || (!t.modOnly && String(t.en || '').trim().split(/\s+/).length <= 3));
+  // 先隔离原始路径，术语遮罩和大小写归一都不能改路径字面值。
+  // 批内编号唯一，避免两行各自的首个占位符被对换后仍通过校验。
+  const boxes = texts.map(() => ({ map: new Map() }));
+  const pathIds = { seq: 1, taken: new Set(blob.match(/\{\{P\d+\}\}/g) || []) };
+  const protectedList = texts.map((t, i) => protectPaths(t, boxes[i], pathIds));
   const masked = maskTerms.length
-    ? texts.map((t) => applyTerms(t, maskTerms, 'mask'))
-    : texts.slice();
+    ? protectedList.map((t) => applyTerms(t, maskTerms, 'mask'))
+    : protectedList;
   const payloadList = (mode === 'mod') ? masked.map(normalizeCaseKeepMasks) : masked;
   // F-023-34（2026-12-09 真机实证）：**驼峰融合名模型一律原样返回**，然后被判 noop。
   // 证据：`noop learned (no retry) {"n":1,"sample":["EveFlightRework"]}`（见 18:35 / 19:04 两次），
@@ -1477,18 +1536,14 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   // 处理：送模型前把**纯驼峰融合名**按词拆开（EveFlightRework → Eve Flight Rework），
   // 键仍是原文（items 下标不变、cache 仍按原串写），只换发出去的那份文本。
   // 遮罩过的条目不动（`『CET』` 之类带符号，正则根本命中不了）——品牌词库因此天然免疫。
-  const sendList = payloadList.map((s) => decamelComposite(s) || s);
-
-  // 路径占位保护（mod 名里基本没有路径，只为 html/ui 的说明书、报错提示服务）
-  const boxes = sendList.map(() => ({ seq: 1, map: new Map() }));
-  const safeList = sendList.map((t, i) => protectPaths(t, boxes[i]));
+  const safeList = payloadList.map((s) => decamelComposite(s) || s);
 
   // F-021-12（0.21）：**没有可译内容**的条目直接原样返回，不送模型。
   // 实测：输入是纯 URL（`https://github.com/...`），`protectPaths` 把它换成 `{{P1}}`，
   // 送过去等于让模型「翻译一个占位符」，它回 `[{"{{P1}}"}}]` 这种畸形 JSON，
   // 整条变成空译文（该翻没翻／漏贴），而且白烧 2 次 HTTP 且不会成功。
   // 判据：去掉 URL / 占位符 / 伪标签后还剩 ≥2 个连续字母才算「有可译文字」。
-  // 只用原文判、不看遮罩后 —— 遮罩会把 `Witcher 3` 变成 `『巫师3』`，按遮罩串判会误判。
+  // 从已隔离路径的原文判断，术语遮罩会把可译的 Witcher 3 变成汉字，所以这里不用术语遮罩串。
   // ⚠ 下面三条正则的字符类里**不许出现裸引号字符**：测试沙箱的 `extractFn` 是简易词法
   //   状态机（只认代码/字符串两态，且把反引号也当字符串定界），注释里混进一个孤立引号
   //   就会让它把后面整段代码当字符串吞掉、函数体配平失败（预算那条套件实测）。
@@ -1524,10 +1579,10 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   // 多动一步（trim／剥壳／塌陷）都可能改坏用户本来就写好的中文。
   const passthru = (t) => toSimplified(String(t == null ? '' : t));
   const noopIdx = [];
-  texts.forEach((t, i) => { if (!hasWord(t)) noopIdx.push(i); });
+  protectedList.forEach((t, i) => { if (!hasWord(t)) noopIdx.push(i); });
   if (noopIdx.length) {
     const allSame = (list) => {
-      const cp = list.map((x) => passthru(x));
+      const cp = list.map((x, i) => restorePaths(passthru(protectedList[i]), boxes[i]));
       try { cp._rejects = new Set(); } catch (e) { /* ignore */ }
       // 一个可译字母都没有（纯符号/纯中文/纯链接）→ 无需翻译，不该被上层当失败重试
       try { cp._noop = new Set(list.map((x) => String(x))); } catch (e) { /* ignore */ }
@@ -1535,12 +1590,13 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     };
     if (noopIdx.length === texts.length) return allSame(texts);
     const rest = [], restPos = [];
-    texts.forEach((t, i) => { if (hasWord(t)) { rest.push(t); restPos.push(i); } });
-    const out = await llmTranslate(cfg, rest, mode, extraRule);
-    const merged = texts.map((x) => passthru(x));
+    const skipped = new Set(noopIdx);
+    texts.forEach((t, i) => { if (!skipped.has(i)) { rest.push(t); restPos.push(i); } });
+    const out = await llmTranslate(cfg, rest, mode, extraRule, opts);
+    const merged = protectedList.map((x, i) => restorePaths(passthru(x), boxes[i]));
     restPos.forEach((orig, j) => { merged[orig] = out[j]; });
     try { merged._rejects = (out && out._rejects) || new Set(); } catch (e) { /* ignore */ }
-    try { merged._noop = new Set(noopIdx.map((i) => String(texts[i]))); } catch (e) { /* ignore */ }
+    try { merged._noop = new Set([...noopIdx.map((i) => String(texts[i])), ...(out._noop || [])]); } catch (e) { /* ignore */ }
     return merged;
   }
 
@@ -1562,7 +1618,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   // 之前写死 4096 撞 4096 的窗口，动态放大到 8192 更是直接超限，
   // LM Studio 返回 400「Context size has been exceeded」，整批作废。
   const inChars = safeList.reduce((n, s) => n + String(s).length, 0);
-  const ctx = await probeContext(base, key, model);
+  const ctx = await probeContext(base, key, model, signal);
+  ensureActive();
   // estIn = 输入 + 系统提示词一起估。输入按字符分类加权（estInputTokens，权重全部
   // 高于 2026-10-23 实测值：中文 0.58 / 日文 0.80 / emoji 1.32 / 英文 0.21 tok/char），
   // 系统提示词按 1.2 字符/token（实测 0.632，留余量）。以前输入用统一 /1.6（=0.625），
@@ -1585,22 +1642,31 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     if (texts.length === 1 && !cfg.__noSplit) {
       const sysTok = Math.ceil(sysPrompt.length / 1.2);
       const per = Math.max(300, Math.floor((ctx - sysTok - 512) / 1.2));
-      const parts = splitLongText(String(texts[0]), per);
+      const parts = splitLongText(protectedList[0], per);
       if (parts.length > 1) {
         const cfg2 = Object.assign({}, cfg, { __noSplit: true });
         const got = [];
-        const subRejects = new Set();
-        for (const p of parts) {
+        for (const [i, p] of parts.entries()) {
+          const [, leading, body, trailing] = p.match(/^(\s*)([\s\S]*?)(\s*)$/);
+          if (!body) { got.push(p); continue; }
+          const originalPart = restorePaths(body, boxes[0]);
+          let sub;
           try {
-            const sub = await llmTranslate(cfg2, [p], mode, extraRule);
-            if (sub && sub._rejects) for (const rr of sub._rejects) subRejects.add(rr);
-            got.push(sub && sub[0] != null ? sub[0] : p);
-          } catch (e) { got.push(p); }
-          await delay(cfg.requestDelayMs || 150);
+            sub = await llmTranslate(cfg2, [originalPart], mode, extraRule, opts);
+          } catch (e) {
+            if (e instanceof Error) e.incompleteTranslation = true;
+            throw e;
+          }
+          if (!sub || sub[0] == null || (sub._rejects && sub._rejects.has(originalPart))
+            || (sub[0] === originalPart && !(sub._noop && sub._noop.has(originalPart)))) {
+            const e = new Error('长文第 ' + (i + 1) + '/' + parts.length + ' 段未获得完整译文');
+            e.code = 'INCOMPLETE_TRANSLATION';
+            throw e;
+          }
+          got.push(leading + sub[0] + trailing);
+          if (i < parts.length - 1) await delay(cfg.requestDelayMs || 150);
         }
-        const res = [got.join('')];
-        try { res._rejects = subRejects; } catch (e) { /* ignore */ }
-        return res;
+        return [got.join('')];
       }
     }
     const e = new Error('CTX_OVER 输入约 ' + estIn + ' token（含系统提示词 ' + Math.ceil(sysPrompt.length / 1.2) +
@@ -1623,19 +1689,18 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   const headers = Object.assign({ 'Content-Type': 'application/json' },
     key ? { Authorization: 'Bearer ' + key } : {});
 
-  // 一次 POST（含原有 429/502/503/504 退避，最多两次）。抽成闭包是为了让
-  // 「空正文 + finish_reason=length → 加倍预算重发一次」复用同一套退避逻辑。
+  // 预算不足重发时，继续使用已通过服务端确认的参数方言与同一套退避逻辑。
   // F-0221-10：按模型名自适应输出参数。推理模型（o/gpt-5/gpt-6 系）拒绝 max_tokens 和
   // temperature，只认 max_completion_tokens —— 这两项必须整组切，只改一个照样 400。
   // 普通模型（含 gpt-5-chat）保持 0.22 的原样，空配置字节等价不受影响。
   const needsNewParams0 = reasoningModelNeedsNewParams(model);
+  let needsNewParams = needsNewParams0;
   // F-023-52：探活要能指定单次超时（30 秒）。不指定时是 180000，与旧行为逐字节一致 ——
   // 只有 index.js 的探活显式传 `opts.timeoutMs` 才会变短。探活若也用 180 秒，
   // 「先探一下服务活没活」就变成「再等三分钟」，探活本身失去意义。
   const tmo = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : 180000;
-  const postChat = async (tokens, forceDialect) => {
-    // forceDialect：名字判错时用 400 报错反向纠一次（见下方 dialectFallback）
-    const needsNewParams = forceDialect === undefined ? needsNewParams0 : forceDialect;
+  const postChat = async (tokens) => {
+    ensureActive();
     const coreParams = {
       model: model,
       messages: [
@@ -1650,7 +1715,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
       coreParams.max_tokens = tokens;              // 普通模型：0.22 原样
     }
     const payload = JSON.stringify(Object.assign({}, eb || {}, coreParams));
-    let rr = await httpRequest(url, 'POST', headers, payload, tmo);
+    let rr = await httpRequest(url, 'POST', headers, payload, tmo, signal);
     // 第十轮（用户实测：中转站偶发 502 导致整批失败）：5xx/429 退避从「最多 2 次」提到 4 次，
     // 且 5xx 用更长的间隔（1.5s / 3s / 5s / 8s）——第三方中转向上游请求偶发失败很常见，
     // 抖动几秒就恢复；以前 3 次全撞上就判死亡，用户看到「全部失败」但其实是服务端打嗝。
@@ -1660,7 +1725,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
       const ra = Number((rr.headers && (rr.headers['retry-after'] || rr.headers['Retry-After'])) || 0);
       const backoff = rr.status === 429 ? 1500 * (attempt + 1) : [1500, 3000, 5000, 8000][attempt] || 8000;
       await delay(ra > 0 ? Math.min(ra * 1000, 15000) : backoff);
-      rr = await httpRequest(url, 'POST', headers, payload, tmo);
+      ensureActive();
+      rr = await httpRequest(url, 'POST', headers, payload, tmo, signal);
     }
     return rr;
   };
@@ -1675,19 +1741,20 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     const dialectMismatch = kd.coreParam
       && /not support|unsupport|not allow|unknown.*param|use .{0,40}instead|instead of/i.test(String(r.body || ''));
     if (dialectMismatch) {
-      const flipped = !needsNewParams0;
-      r = await postChat(outTokens, flipped);
+      needsNewParams = !needsNewParams0;
+      r = await postChat(outTokens);
     }
   }
-  // 只在「成功响应 + 空正文 + finish_reason=length」时加预算重发一次。
-  // 结构化 JSON 输出被截断时不能续写拼接（会漂移 / 重开键），只能整批丢弃重发。
-  // 非 length 的空正文（模型真没吐东西 / 审核）保持旧行为，不重试。
+  // 明确截断时最多扩大输出预算重发一次。首批正文无论是否可解析都不能采纳。
+  const truncated = (reply) => /^(?:length|max_tokens|max_output_tokens)$/.test(reply.finishReason);
   if (r.status >= 200 && r.status < 300) {
     let peek = null;
     try { peek = readChatCompletion(JSON.parse(r.body)); } catch (e) { peek = null; }
-    const bigger = shouldRetryEmpty(peek, outTokens, room);
+    const bigger = shouldRetryEmpty(peek, outTokens, room)
+      || (peek && truncated(peek) ? retryBudgetOf(outTokens, room) : 0);
     if (bigger) r = await postChat(bigger);
   }
+  ensureActive();
 
   if (r.status < 200 || r.status >= 300) {
     // 第五轮终审根治：400 分类一次，结论编码进抛错串（[K=XX]），诊断直接读标记 ——
@@ -1733,6 +1800,11 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
   }
 
   const got = readChatCompletion(JSON.parse(r.body));
+  if (truncated(got)) {
+    const e = new Error('模型输出被截断 (finish_reason=' + got.finishReason + ')');
+    e.code = 'INCOMPLETE_TRANSLATION';
+    throw e;
+  }
   const content = got.content;
   if (!content) {
     // 探针（F-019-16）：把 finish_reason / reasoning 长度 / 用量结构化带上。
@@ -1995,8 +2067,8 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
       });
     }
     s = toSimplified(s).trim();
-    // 模型有时把路径反斜杠多转义一层（C:\\Users 变成 C:\\\\Users），原文没这层就压平
-    if (String(src).indexOf('\\\\') === -1 && s.indexOf('\\\\') !== -1) s = s.replace(/\\\\/g, '\\');
+    // 未遮蔽的反斜杠可能多转义一层，遇到字面量转义时保留原样。
+    if (String(src).indexOf('\\\\') === -1 && s.indexOf('\\\\') !== -1) s = s.replace(/\\\\(?![\\nrt])/g, '\\');
     // 模型偶尔把整条译文用【】/「」/『』括起来当"标题"（实测短名称会这样），原文没有就剥掉
     // 注意：原文可能是被 JSON 包了一层的标题（["LogicMods Load Order"]），判断时要看壳里的真实内容
     const srcBare = String(src == null ? '' : src).replace(/^\s*\[\s*"([\s\S]*)"\s*\]\s*$/, '$1');
@@ -2042,19 +2114,22 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
       const m3 = s.match(/^["'“”‘’]([\s\S]*)["'“”‘’]$/);
       if (m3 && m3[1].trim()) s = m3[1].trim();
     }
-    // 占位符丢了 → 这条算失败，宁可留英文也不要把界面搞坏
-    const holes = String(src).match(/\{\{[^{}]+\}\}|%[sd]|\$\{\d+\}/g) || [];
-    for (const h of holes) {
-      if (s.indexOf(h) === -1) return markReject(src);
-    }
     // html 模式：伪标签必须成对且编号一致，否则还原时会把链接/图标插错位置
     if (mode === 'html') {
-      const want = (String(src).match(/<i(\d+)>/g) || []).map((x) => x.slice(2, -1)).sort();
-      const got = (String(s).match(/<i(\d+)>/g) || []).map((x) => x.slice(2, -1)).sort();
-      const gotClose = (String(s).match(/<\/i(\d+)>/g) || []).length;
-      if (want.join(',') !== got.join(',') || gotClose !== got.length || got.length !== (String(src).match(/<\/i(\d+)>/g) || []).length) {
-        return markReject(src);
-      }
+      const structure = value => {
+        const stack = [], tags = [];
+        for (const [, close, id] of String(value).matchAll(/<(\/?)i(\d+)>/g)) {
+          if (close) {
+            if (stack.pop() !== id) return null;
+          } else {
+            tags.push((stack[stack.length - 1] || '') + ':' + id);
+            stack.push(id);
+          }
+        }
+        return stack.length ? null : tags.sort().join(',');
+      };
+      const wanted = structure(src);
+      if (wanted === null || structure(s) !== wanted) return markReject(src);
     }
     // BBcode：原文成对、译文拆了 → 宁可留英文，也不要在界面上露出 </i>
     if (/\[[a-z]+[\]=\/]/i.test(String(src)) && bbcodeBalanced(src) && !bbcodeBalanced(s)) {
@@ -2063,13 +2138,40 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     // 长文漏译保护：长段落译文短得离谱 → 模型偷懒概括或输出被截断。
     // 宁可返回原文让上层切片重翻，也不要把半截中文写进页面（用户实测「半页多没翻出来」）。
     // 正常英译中压缩比 0.4~0.6，低于 0.25 基本可以确定是漏译。
-    const srcLen = String(src).length;
-    if (mode === 'html' && srcLen > 300 && s.length < srcLen * 0.25) return markReject(src);
     // 反向缩写对：原文 SFW、译文写成 NSFW（或反过来）→ 语义反转，宁可留英文。
     // 返回原文后 out[k]===chunk[k]，retryEchoed 会再单条重试一次；仍反转就停在英文。
     if (mode === 'mod' && sfwInverted(src, s)) return markReject(src);
     return s;
   }
+
+  const finishProtected = (raw, i) => {
+    const src = String(texts[i]);
+    const box = boxes[i];
+    const protectedSource = protectedList[i];
+    const pathOrder = (value) => (value.match(/\{\{P\d+\}\}/g) || []).join(',');
+    const expected = pathOrder(protectedSource);
+    if (pathOrder(raw) !== expected) return markReject(src);
+    // 路径中的反斜杠不属于教程转义。独立字面量已遮蔽，仍需禁用自动换行。
+    const literal = /\\n/.test(raw) && [...box.map.values()].some(v => /^\\+[nrt]/.test(v));
+    const finished = finishOne(literal ? raw : restoreLiteralNewlines(raw, protectedSource), src);
+    if (finished === src && rejects.has(src)) return finished;
+    if (pathOrder(finished) !== expected) return markReject(src);
+    if (mode === 'html' && protectedSource.length > 300 && finished.length < protectedSource.length * 0.25) {
+      return markReject(src);
+    }
+    // 无编号 printf 参数顺序决定取值；具名和显式编号参数可换序。URL 编码仍在路径遮罩内。
+    const holes = value => {
+      const ordered = [], named = [];
+      const tokens = /\{\{[^{}]+\}\}|\$?\{\d+\}|%%|%(?:\d+\$)?[-+#0']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[diuoxXfFeEgGaAcsp](?![A-Za-z0-9_])/g;
+      for (const token of value.match(tokens) || []) {
+        if (token.startsWith('%') && token !== '%%' && !/^%\d+\$/.test(token)) ordered.push(token);
+        else named.push(token);
+      }
+      return JSON.stringify([ordered, named.sort()]);
+    };
+    if (holes(protectedSource) !== holes(finished)) return markReject(src);
+    return restorePaths(finished, box);
+  };
 
   let arr = extractJsonArray(content);
   // F-021-11（0.21）：单条输入 + 模型吐**多段粘连**（段尾忘写闭合引号）时先把各段捞回来。
@@ -2086,17 +2188,11 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     // 光靠字符类 `\s` 清不掉（B-009 实测残留 `\n\n` 四个字符 → 长度判据误拒）。
     const stray = split.stray.replace(/\\[nrt]/g, '').replace(/[\[\]"“”'‘’\s,，:：、\\]/g, '');
     if (segs.length >= 2 && cjkSegs >= 1 && stray.length <= 2) {
-      const box0 = boxes[0];
-      const holeLost = box0 && box0.map.size
-        && [...box0.map.keys()].some((k) => segs.join('').indexOf(k) === -1);
-      if (!holeLost) {
-        return withRejects([restorePaths(finishOne(segs.join('\n\n'), texts[0]), box0)]);
-      }
+      return withRejects([finishProtected(segs.join('\n\n'), 0)]);
     }
   }
   if (!arr || arr.length === 0) {
-    // 解析失败最常见的原因就是输出被 max_tokens 截断（长 changelog 批）：
-    // 先把完整的前几条捞回来，缺的置 null 交给上层单条补发，别整批作废
+    // 无明确截断信号时，仍可从格式破损的数组中取完整前项并补发缺项。
     const salvaged = salvageJsonArray(content);
     if (salvaged.length > 0) arr = salvaged;
   }
@@ -2115,23 +2211,12 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
       // （实测 `leakedB:true`、`rejectsB:[]`、界面出现整句 AI 拒答且不计失败）。
       // 与单条兜底共用同一判据；命中就打回原文并计一次拒收，让上层重试。
       if (looksMetaText(raw, texts[i])) return markReject(texts[i]);
-      const box = boxes[i];
-      // 占位符被模型吃掉 = 路径没了。宁可这条留英文，也不要吐出坏路径让人照着删文件
-      if (box && box.map.size) {
-        for (const k of box.map.keys()) if (raw.indexOf(k) === -1) return markReject(texts[i]);
-      }
-      const done = restorePaths(finishOne(raw, texts[i]), box);
+      const done = finishProtected(raw, i);
       // 模型原样返回 + 这条本来就无需翻译（专名/标识符/已是中文）→ 标 noop。
       // 以前批量数组路径完全没有这一步：echo 既不进 _rejects 也不进 _noop，DOM 层
       // 既不算成功也不记失败，于是每次重渲染都重新入队重送（Steam 那条就是这么刷的）。
-      if (String(done) === String(texts[i]) && isNoopEcho(texts[i])) return markNoop(texts[i]);
-      // 模型会重新编号甚至臆造占位符（实测：URL 掩码是 {{P1}}，模型回成 {{P2}} 还多造
-      // 一个 {{P1}}；另有 "Released under" 被译成 "以{{license}}许可发布"）。上面的 box
-      // 校验只看「原占位符在不在」，防不住这种。还原后残留的字面量会直接显示给用户，
-      // 所以译文里出现源文没有的 {{...}} 一律按格式不合规打回，宁可留英文。
-      const srcHoles = new Set((String(texts[i]).match(/\{\{[^{}]+\}\}/g) || []));
-      const outHoles = String(done).match(/\{\{[^{}]+\}\}/g) || [];
-      if (outHoles.some((h) => !srcHoles.has(h))) return markReject(texts[i]);
+      if (String(done) === String(texts[i]) && isNoopEcho(texts[i])
+        && (raw === protectedList[i] || !rejects.has(String(texts[i])))) return markNoop(texts[i]);
       return done;
     });
     while (mapped.length < texts.length) mapped.push(null);
@@ -2167,11 +2252,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     const parts = trySplit(/[、，,；;]/) || trySplit(/[、，,；;]|以及/);
     if (parts) {
       const mapped2 = parts.map((p, i) => {
-        const box = boxes[i];
-        if (box && box.map.size) {
-          for (const k of box.map.keys()) if (p.indexOf(k) === -1) return markReject(texts[i]);
-        }
-        try { return restorePaths(finishOne(p, texts[i]), box); } catch (e) { return markReject(texts[i]); }
+        try { return finishProtected(p, i); } catch (e) { return markReject(texts[i]); }
       });
       return withRejects(mapped2);
     }
@@ -2246,11 +2327,7 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
     // 判据明细与误伤数据的记录都在那个函数上方。
     if (looksMetaText(raw, src)) throw new Error('模型回复是说明文字不是译文: ' + raw.slice(0, 200));
     if (raw !== src && structurallyOk) {
-      const box0 = boxes[0];
-      if (box0 && box0.map.size) {
-        for (const k of box0.map.keys()) if (raw.indexOf(k) === -1) return withRejects([markReject(src)]);
-      }
-      return withRejects([restorePaths(finishOne(raw, src), box0)]);
+      return withRejects([finishProtected(raw, 0)]);
     }
     // 回声分两种：真失败（该翻没翻）和「无需翻译」（源文已是中文 / 专名 / 标识符）。
     // 以前一律落到下面的 throw，上层记 failCache，两轮后 -1 永久跳过——每次出现都白烧
@@ -2273,10 +2350,11 @@ async function llmTranslate(cfg, texts, modeOverride, extraRule, opts) {
 async function libreTranslate(cfg, one) {
   const eps = cfg.libreEndpoints || [];
   for (const ep of eps) {
+    if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return null;
     try {
       const body = JSON.stringify({ q: one, source: 'en', target: 'zh' });
       const r = await httpRequest(ep.replace(/\/+$/, '') + '/translate', 'POST',
-        { 'Content-Type': 'application/json' }, body, 30000);
+        { 'Content-Type': 'application/json' }, body, 30000, cfg.runtimeSignal);
       if (r.status >= 200 && r.status < 300) {
         const j = JSON.parse(r.body);
         if (j && j.translatedText) return j.translatedText;
@@ -2304,7 +2382,16 @@ function splitLongText(t, limit) {
     for (const sen of para.split(/(?<=[。！？；!?;])/)) {
       if (!sen) continue;
       if (sen.length <= cap) { pieces.push(sen); continue; }
-      for (let i = 0; i < sen.length; i += cap) pieces.push(sen.slice(i, i + cap));
+      let i = 0;
+      while (i < sen.length) {
+        let end = Math.min(i + cap, sen.length);
+        // 分段时路径已经替换成短占位符，硬切边界也要保住整个占位符。
+        const marker = sen.lastIndexOf('{{P', end - 1);
+        if (marker > i && /^\{\{P\d+\}\}/.test(sen.slice(marker))
+          && sen.indexOf('}}', marker) + 2 > end) end = marker;
+        pieces.push(sen.slice(i, end));
+        i = end;
+      }
     }
   }
   const chunks = [];
@@ -2463,6 +2550,7 @@ async function retryEchoed(cfg, chunk, out, results, idxs, mode) {
   if (idx.length > 20) return 0;                    // 太多说明批太大，交给下一次更小的批
   let fixed = 0;
   for (const k of idx) {
+    if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) break;
     try {
       const one = await llmTranslate(cfg, [chunk[k]], mode);
       if (one && one[0] && one[0] !== chunk[k]) { results[idxs[k]] = one[0]; fixed++; }
@@ -2769,6 +2857,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
   // 的 `err:` 字段看，否则日志里只有 `nullN` 没有原因。
   let batchErr = '';
   const run = async (g) => {
+    if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
     const chunk = g.map((i) => texts[i]);
     // 逐条兜底（cache 优先 → 单条重发 → 可选 LibreTranslate）。
     // 抽成函数是因为有**两个入口**，两条必须走同一份实现，否则口径又漂：
@@ -2778,6 +2867,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
     //   拆半已删，见下面取结果那段注释。）
     const fallbackOne = async () => {
       for (let k = 0; k < chunk.length; k++) {
+        if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
         const t = chunk[k];
         let r = cache[t];
         if (!r) {
@@ -2793,10 +2883,13 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
             if (single && single._noop) for (const rr of single._noop) noops.add(rr);
             r = single[0];
           } catch (e) {
+            if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
+            batchErr = String((e && e.message) || e).slice(0, 600);
             // 公共 LibreTranslate 是隐私暗通道（文本逐条发往第三方服务器）：
             // 出厂配置不再预置 fallbackLibre / libreEndpoints，只有用户**显式**打开
             // 开关**并且**自己配了端点才启用（README 有说明）。单有条件都不触发。
-            if (cfg.fallbackLibre === true && Array.isArray(cfg.libreEndpoints) && cfg.libreEndpoints.length > 0) {
+            if (!(e && (e.incompleteTranslation || e.code === 'INCOMPLETE_TRANSLATION'))
+              && cfg.fallbackLibre === true && Array.isArray(cfg.libreEndpoints) && cfg.libreEndpoints.length > 0) {
               r = await libreTranslate(cfg, t);
             }
           }
@@ -2823,6 +2916,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
         if (!out || out.length !== chunk.length) throw new Error('batch shape ' + (out ? out.length : 'null') + '/' + chunk.length);
         break;
       } catch (e) {
+        if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
         // 0.24 反审（修6 + 补修 B1）：以前截 120 字，而 401 的 body 上限是 460、[A=kind] 拼在末尾。
         // 480 仍不够：满长 body 时 "HTTP 401 "(9) + 460 + " [A=channel]"(12) = 481，
         // 右括号正好落在第 481 字被截掉，apiErrHint 的 \[A=...\] 匹配失败 → 退化成通用密钥文案；
@@ -2836,7 +2930,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
         if (whole === 0 && typeof batchNetGuard === 'function'
           && typeof isNetishErr === 'function' && isNetishErr(e)) {
           let verdict = '';
-          try { verdict = await batchNetGuard({ err: batchErr, count: chunk.length }); } catch (ge) { verdict = ''; }
+          try { verdict = await batchNetGuard({ err: batchErr, count: chunk.length, signal: cfg.runtimeSignal }); } catch (ge) { verdict = ''; }
           if (verdict === 'retry') continue;   // 探活通 → 整批重发一次
           if (verdict === 'stop') return;      // 探活不通 / 次数用完 → 保持 null，交给上层计失败
         }
@@ -2849,15 +2943,17 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
       if (out && out._noop) for (const r of out._noop) noops.add(r);
       for (let k = 0; k < chunk.length; k++) res[g[k]] = out[k];
       await retryEchoed(cfg, chunk, out, res, g, mode);
-      // 模型少返条目（max_tokens 截断后 salvage 的尾巴，或干脆漏译——实测 37 条
-      // 长文批次 finish=stop 却只回 30 条）：llmTranslate 会把缺的补 null，
+      // 模型少返条目（实测 37 条长文批次 finish=stop 却只回 30 条），核心把缺的补 null，
       // 这里必须像 translateConcurrently 一样单条补发，否则这些条目永远停空
       for (let k = 0; k < chunk.length; k++) {
+        if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
         if (res[g[k]] != null) continue;
         try {
           const one = await llmTranslate(cfg, [chunk[k]], mode);
+          if (one && one._rejects) for (const r of one._rejects) rejects.add(r);
+          if (one && one._noop) for (const r of one._noop) noops.add(r);
           if (one && one[0] != null) res[g[k]] = one[0];
-        } catch (e) { /* 保持 null，上层计失败 */ }
+        } catch (e) { batchErr = String((e && e.message) || e).slice(0, 600); }
         await delay(cfg.requestDelayMs || 150);
       }
       // 串行错位守卫（B3）：shape 守卫抓不到「长度对、内容整体位移」。
@@ -2871,6 +2967,7 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
       const eff = g.map((gi) => res[gi]);
       const shifted = mode === 'mod' ? findMisaligned(chunk, eff) : [];
       for (const k of shifted) {
+        if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
         try {
           const one = await llmTranslate(cfg, [chunk[k]], mode);
           // 照抄原文不算修好：模型对 P1/Mods/BepInEx 这类短名的常见形态就是原样抄回。
@@ -2879,6 +2976,9 @@ async function translateBatch(cfg, cache, texts, mode, splitKey) {
           if (one && one[0] != null && one[0] !== chunk[k]) res[g[k]] = one[0];
         } catch (e) { /* 保持原译文，交给上层计失败 */ }
         await delay(cfg.requestDelayMs || 150);
+      }
+      for (const k of g) {
+        if (res[k] != null && res[k] !== texts[k]) { rejects.delete(String(texts[k])); noops.delete(String(texts[k])); }
       }
       return;
     } catch (e) {
@@ -2947,6 +3047,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
   };
 
   const runGroup = async (g, wholeAttempt) => {
+    if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
     const chunk = g.map((i) => texts[i]);
     emit({ type: 'start', idxs: g });
     // 0.20 F-020-20（外审 O-3）：一组的 start 只发一次，end 也必须只发一次。
@@ -2966,11 +3067,14 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
       for (let k = 0; k < chunk.length; k++) results[g[k]] = out[k];
       const fixed = await retryEchoed(cfg, chunk, out, results, g, mode);
       if (fixed > 0) retried += fixed;
-      // 被 max_tokens 截断时抢救出来的前半段是好的，后半段是 null：单条补发（一般只有 1-2 条）
+      // 正常停止却缺少条目时，只补发空位。
       for (let k = 0; k < chunk.length; k++) {
+        if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
         if (results[g[k]] != null) continue;
         try {
           const one = await llmTranslate(cfg, [chunk[k]], mode);
+          if (one && one._rejects) for (const r of one._rejects) rejects.add(r);
+          if (one && one._noop) for (const r of one._noop) noops.add(r);
           if (one && one[0] != null) results[g[k]] = one[0];
           else lastErr = 'empty single';
         } catch (e) { lastErr = String((e && e.message) || e).slice(0, 600); }
@@ -2984,6 +3088,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
       const eff = g.map((gi) => results[gi]);
       const shifted = mode === 'mod' ? findMisaligned(chunk, eff) : [];
       for (const k of shifted) {
+        if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
         try {
           const one = await llmTranslate(cfg, [chunk[k]], mode);
           // 同 translateBatch：照抄原文不算修好（短名常态），否则会把一条正确的中文
@@ -2998,6 +3103,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
       // 只回来一部分就保留原译文 ③重试抛错也保留原译文 —— 任何情况都不丢条。
       if (mode === 'mod') {
         for (let k = 0; k < chunk.length; k++) {
+          if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
           const cur = results[g[k]];
           if (cur == null) continue;
           const lost = lostToolTerms(chunk[k], cur);
@@ -3015,6 +3121,10 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
           await delay(cfg.requestDelayMs || 150);
         }
       }
+      if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
+      for (const k of g) {
+        if (results[k] != null && results[k] !== texts[k]) { rejects.delete(String(texts[k])); noops.delete(String(texts[k])); }
+      }
       finished += chunk.length;
       if (onProgress) onProgress(finished, texts.length);
       if (typeof onItem === 'function') {
@@ -3025,6 +3135,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
       emitDone(g);   // F-019-24：这组可以贴屏了，不必等其他车道
       return;
     } catch (e) {
+      if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
       // 上下文超限：劈半重发。整组直接判失败会让页面永远停在英文（用户实测「等几分钟还是英文」）
       if (e && e.code === 'CTX_OVER' && g.length > 1) {
         endOnce();
@@ -3044,7 +3155,7 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
       if (!wholeAttempt && typeof batchNetGuard === 'function'
         && typeof isNetishErr === 'function' && isNetishErr(e)) {
         let verdict = '';
-        try { verdict = await batchNetGuard({ err: lastErr, count: chunk.length }); } catch (ge) { verdict = ''; }
+        try { verdict = await batchNetGuard({ err: lastErr, count: chunk.length, signal: cfg.runtimeSignal }); } catch (ge) { verdict = ''; }
         if (verdict === 'retry') return await runGroup(g, 1);
         if (verdict === 'stop') return;
       }
@@ -3052,12 +3163,17 @@ async function translateConcurrently(cfg, cache, texts, concurrency, onProgress,
       endOnce();                                 // 与上面劈半分支共用，只发一次
     }
     for (let k = 0; k < chunk.length; k++) {
+      if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
       // 缓存命中直接收：不进 onItem/onProgress（既有语义，改动会影响面板进度口径）
       const cached = cache[chunk[k]];
       if (cached) { results[g[k]] = cached; continue; }
       try {
-        results[g[k]] = (await llmTranslate(cfg, [chunk[k]], mode))[0] || null;
+        const one = await llmTranslate(cfg, [chunk[k]], mode);
+        if (one && one._rejects) for (const r of one._rejects) rejects.add(r);
+        if (one && one._noop) for (const r of one._noop) noops.add(r);
+        results[g[k]] = one[0] || null;
       } catch (e) { lastErr = String((e && e.message) || e).slice(0, 600); }
+      if (cfg.runtimeSignal && cfg.runtimeSignal.aborted) return;
       // F-020-24（v4 审计 §7.6）：逐条兜底这条路上的失败以前**一条都不报给面板** ——
       // 整组失败 → 逐条重发 → 仍然失败，`B.fail` 一动不动，面板显示「失败 0」。
       // 成功路径 2027 段是报的，这里补齐才有可比性；`B.ok - B.fail` 也才敢当成功率用。
@@ -3269,6 +3385,9 @@ function apiErrHint(err) {
     identified = true;
   } else if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|bad url/i.test(s)) {
     diag = '接口网址连不上——多半是「接口地址」填错了或服务没启动。检查地址末尾有没有 /v1、有没有多余空格；本地 LM Studio 要点 Start Server。';
+    identified = true;
+  } else if (/模型输出被截断/.test(s)) {
+    diag = '模型达到输出上限，译文没有完整返回。可以缩小每批文本量后重试。';
     identified = true;
   } else if (/模型返回为空/.test(s)) {
     diag = '模型这次没吐出内容，重试一次；老是这样就换个模型。';

@@ -301,6 +301,10 @@ function fileStemOf(s, opts) {
  */
 function cleanStaleCache(cache, keepSet, cjkRe) {
   let cleaned = 0;
+  // F-025-43：只信本扩展收到明确 _noop 后记录的缩写和首字母大写品牌。
+  // 旧缓存仅凭键值相同不足以区分缩写和照抄。清空缓存时元数据随之删除。
+  const known = new Set(Array.isArray(cache._noopTerms) ? cache._noopTerms : []);
+  const retained = [];
   for (const k of Object.keys(cache)) {
     // 元数据键（_ver 版本戳等）不是译文，值本来就不是中文 → 必须先跳，
     // 否则下面的无中文判定会把版本戳吃掉，每次启动都判「跨版本」重清一次。
@@ -318,11 +322,17 @@ function cleanStaleCache(cache, keepSet, cjkRe) {
     // 两种形态键上可分（序列化单元必带 <iN>/{{N}}），故按形态豁免而不是全放过。
     const isNoopMark = v === k && /<i\d+>|\{\{\d+\}\}/.test(k);
     if (isNoopMark) continue;
+    if (v === k && known.has(k) && /^[A-Z][a-zA-Z]*$/.test(k)) {
+      retained.push(k);
+      continue;
+    }
     if (!v || v === k || !cjkRe.test(v)) { delete cache[k]; cleaned++; continue; }
     // P3-3：keep 表名字被硬译进缓存（Vortex→漩涡 / UE4SS→Ue4ss插件）。keep 的 key
     // 入队时就被 keepSet 拦了，缓存里存在就是旧版本污染 → 启动即清。
     if (keepSet.has(k)) { delete cache[k]; cleaned++; continue; }
   }
+  if (retained.length) cache._noopTerms = retained;
+  else delete cache._noopTerms;
   return cleaned;
 }
 
@@ -342,6 +352,7 @@ function startDomTranslator(opts) {
   // F-023-36（2026-12-09）：名字闸门认出来、cache.json 却没有译文时，以前直接放弃 ——
   // 那行永远英文且没有任何补救通道。这个回调让 DOM 层能请求状态层补翻一次（限流在 index.js）。
   const requestNameRetranslate = typeof opts.requestNameRetranslate === 'function' ? opts.requestNameRetranslate : null;
+  const isRestoredName = typeof opts.isRestoredName === 'function' ? opts.isRestoredName : null;
   // F-022-31（0.22）：下载链专用查缓存。模组链的 nameTranslationOf 已不再回退扫 `dlname:`
   // 前缀键（与 findCacheByStem 口径对齐、消跨档串味），所以下载文件名贴名必须走这条。
   const dlNameCacheOf = typeof opts.dlNameCacheOf === 'function' ? opts.dlNameCacheOf : null;
@@ -499,6 +510,76 @@ function startDomTranslator(opts) {
   const CONTENT_TEXT_SEL = '[class*="changelog"],[class*="description"],[class*="markdown"],[class*="readme"],[class*="prose"]';
 
   const ATTRS = ['title', 'placeholder', 'aria-label'];
+  const ownedText = new WeakMap();
+  const ownedAttrs = new WeakMap();
+  const ownedBlocks = new WeakMap();
+  let ownershipObserver = null;
+  let invalidatedWrites = 0;
+
+  function invalidateRemovedWrites(root) {
+    const pending = [root];
+    while (pending.length > 0) {
+      const node = pending.pop();
+      if (ownedText.delete(node)) invalidatedWrites++;
+      if (ownedAttrs.delete(node)) invalidatedWrites++;
+      if (ownedBlocks.delete(node)) invalidatedWrites++;
+      for (const child of node.childNodes) pending.push(child);
+    }
+  }
+
+  function invalidateOwnedWrites(records) {
+    for (const change of records) {
+      const target = change.target;
+      if (change.type === 'attributes') {
+        if (ownedAttrs.get(target)?.delete(change.attributeName)) invalidatedWrites++;
+      } else if (change.type === 'characterData') {
+        if (ownedText.delete(target)) invalidatedWrites++;
+      } else if (change.type === 'childList') {
+        for (const node of change.removedNodes) invalidateRemovedWrites(node);
+      }
+      let el = target.nodeType === 1 ? target : target.parentElement;
+      for (; el; el = el.parentElement) {
+        if (ownedBlocks.delete(el)) invalidatedWrites++;
+        // 行被复用时，宿主可能只改了可见内容，留下同值的提示属性。
+        if (change.type !== 'attributes' && ownedAttrs.delete(el)) invalidatedWrites++;
+      }
+    }
+  }
+
+  function drainOwnedWrites() {
+    if (ownershipObserver) invalidateOwnedWrites(ownershipObserver.takeRecords());
+  }
+
+  function finishOwnedWrites(isOwn) {
+    if (ownershipObserver) {
+      invalidateOwnedWrites(ownershipObserver.takeRecords().filter((change) => !isOwn(change)));
+    }
+  }
+
+  function rememberTextWrite(node, before, block) {
+    const after = node.nodeValue;
+    if (before === after) return;
+    const previous = ownedText.get(node);
+    ownedText.set(node, {
+      before: previous && previous.after === before ? previous.before : before,
+      after, parent: node.parentNode, block,
+    });
+  }
+
+  function writeOwnedAttribute(el, attr, before, after) {
+    if (before === after) return;
+    drainOwnedWrites();
+    el.setAttribute(attr, after);
+    finishOwnedWrites((change) => change.target === el && change.attributeName === attr);
+    if (el.getAttribute(attr) !== after) return;
+    let attrs = ownedAttrs.get(el);
+    if (!attrs) ownedAttrs.set(el, attrs = new Map());
+    const previous = attrs.get(attr);
+    attrs.set(attr, {
+      before: previous && previous.after === before ? previous.before : before,
+      after, parent: el.parentNode,
+    });
+  }
   const MAX_LEN = 3000;   // 单个翻译单元上限；超过则切分成多片（见 splitUnit）
   const PART_LEN = 800;   // 超长块切片目标长度（本地 7B 一次 800 字符最稳，不会截断）
 
@@ -713,6 +794,15 @@ function startDomTranslator(opts) {
   let flushTimer = null;
   let saveTimer = null;
   let flushing = false;
+  const configEnabled = () => !cfg || (cfg.enabled !== false && cfg.domTranslate !== false);
+  let domEnabled = configEnabled();
+  let requestScope = new AbortController();
+  let probing = false;
+  let discardedWork = 0;
+  let discardLogAt = 0;
+  const isCurrent = (scope) => scope === requestScope && domEnabled && configEnabled();
+  const canRequest = () => syncConfig() && (!opts.canSend || opts.canSend());
+  const requestConfig = (scope) => ({ ...cfg, runtimeSignal: scope.signal });
   let writing = false;
   // 写入期间 MutationObserver 的回调直接被丢掉：如果 React 在我们写的时候同步重渲染
   // （redux dispatch 常常同步），那批 mutation 就永久丢失，元素停在英文等 2 秒后的重扫。
@@ -879,7 +969,7 @@ function startDomTranslator(opts) {
   /** 滚动/尺寸变化后重排（debounce 300ms，滚动过程中不跑，避免抢主线程） */
   let prioTimer = null;
   function schedulePriorityRefresh() {
-    if (prioTimer) return;
+    if (prioTimer || !configEnabled()) return;
     prioTimer = setTimeout(() => {
       prioTimer = null;
       try {
@@ -1524,6 +1614,7 @@ function startDomTranslator(opts) {
       // 全小写短语多半是普通英文（`a new outfit`），不当名字学
       if (!/^[A-Z0-9]/.test(toks[0])) continue;
       if (nameFillMap && nameFillMap.has(p)) continue;
+      if (typeof isRestoredName === 'function' && isRestoredName(p)) continue;
       if (Object.prototype.hasOwnProperty.call(cache, p)) continue;
       if (harvestTried.has(p)) continue;
       harvestTried.add(p);
@@ -1535,26 +1626,31 @@ function startDomTranslator(opts) {
 
   function scheduleHarvest() {
     if (harvestTimer || harvestPool.size === 0) return;
-    if (cfg && cfg.enabled === false) return;
+    if (!configEnabled()) return;
     harvestTimer = setTimeout(runHarvest, 1500);
     if (harvestTimer && typeof harvestTimer.unref === 'function') harvestTimer.unref();
   }
 
   async function runHarvest() {
     harvestTimer = null;
-    if (harvestPool.size === 0) return;
+    if (harvestPool.size === 0 || !canRequest()) return;
     if (typeof translateBatch !== 'function') { harvestPool.clear(); return; }
     if (harvestN >= NAME_HARVEST_MAX) { harvestPool.clear(); return; }
-    const list = Array.from(harvestPool).slice(0, 10);
+    const list = Array.from(harvestPool)
+      .filter((name) => typeof isRestoredName !== 'function' || !isRestoredName(name))
+      .slice(0, 10);
     harvestPool.clear();
+    if (list.length === 0) return;
     harvestN += list.length;
+    const scope = requestScope;
     try {
-      const res = await translateBatch(cfg, cache, list, 'html');
+      const res = await translateBatch(requestConfig(scope), cache, list, 'html');
+      if (!isCurrent(scope)) return;
       let learned = 0;
       const got = [];
       list.forEach((p, i) => {
         const zh = res && res[i];
-        if (!zh || zh === p || typeof zh !== 'string') return;
+        if (!zh || zh === p || typeof zh !== 'string' || (res._rejects && res._rejects.has(p))) return;
         const v = zh.replace(/<[^>]+>/g, '').replace(/\{\{\d+\}\}/g, ' ').trim();
         if (!CJK.test(v)) return;
         if (/译文|译名|中文名|翻译/.test(v)) return;
@@ -1573,7 +1669,7 @@ function startDomTranslator(opts) {
         // 学到了新名字 → 已经渲染出来的文本要用新表再回填一遍，不用等用户动页面
         try { kick('name-harvest'); } catch (e) { /* ignore */ }
       }
-    } catch (e) { log('warn', 'name harvest fail', String(e)); }
+    } catch (e) { if (isCurrent(scope)) log('warn', 'name harvest fail', String(e)); }
   }
 
   /** 把译文里出现的已知英文名换成中文名。table 为空时原样返回（零成本）。 */
@@ -1590,6 +1686,7 @@ function startDomTranslator(opts) {
     const out = s.replace(nameFillRe, (m, pre, hit, paren) => {
       const zhName = nameFillMap.get(hit);
       if (!zhName) return m;
+      if (typeof isRestoredName === 'function' && isRestoredName(hit)) return m;
       // 括注是纯中文的另一种译名 → 丢掉，避免「新名（旧名）」
       const dropParen = !!paren && /^[\s（]*[\u4e00-\u9fff]/.test(paren);
       return pre + zhName + (dropParen ? '' : (paren || ''));
@@ -1599,12 +1696,17 @@ function startDomTranslator(opts) {
     return out;
   }
 
-  function lookup(t) {
-    const r = lookupRaw(t);
+  function onlyBracketWidth(t, c) {
+    if (typeof c !== 'string' || t === c || !CJK.test(t) || !/[()（）]/.test(t)) return false;
+    const fold = s => s.replace(/（/g, '(').replace(/）/g, ')');
+    return fold(t) === fold(c);
+  }
+  function lookup(t, provenance) {
+    const r = lookupRaw(t, provenance);
     return (r == null) ? r : backfillNames(stripShell(t, r));
   }
 
-  function lookupRaw(t) {
+  function lookupRaw(t, provenance) {
     if (!t) return null;
     if (termExact) {
       // 建表时用 normKey 归一过（Vortex 的 known 游戏名有 13 个带制表符），
@@ -1625,7 +1727,13 @@ function startDomTranslator(opts) {
     const nzWrap = nameChainOfWrapper(t);
     if (nzWrap) return nzWrap;
     const c = cache[t];
-    if (c && c !== t) return c;
+    if (c && c !== t) {
+      // F-025-42：中文原文仅括号宽度不同，保留宿主显示，已有缓存也会阻止重新入队。
+      // 不动词库、用户术语或真正改变了文字的译文。
+      if (onlyBracketWidth(t, c)) return null;
+      if (provenance) provenance.fromCache = true;
+      return c;
+    }
     // 出厂固定词/短语（F-019-36）—— **排在 cache（domCache.json）之后，当最后的兜底**。
     // 0.19 审计修正（F-019-39）：原先排在词库与 cache 之前。当时理由是「压住 domCache
     // 里已经写脏的值」，但代价更大：
@@ -1904,7 +2012,7 @@ function startDomTranslator(opts) {
   /** 原地回填：只改文本节点的 nodeValue，**不增删任何元素节点**。
    *  这是避免「React 找不到节点 → insertBefore 崩溃」的关键：结构不动，React 完全无感。
    *  递归处理嵌套行内元素；任何一层对不齐就整体放弃（交给重建或保持英文）*/
-  function applyInPlace(el, zh, slots) {
+  function applyInPlace(el, zh, slots, fromCache) {
     const toks = parseTokens(zh);
     if (!toks) return false;
     // 译文里一个汉字都没有就别动 DOM。写了也会在末尾被 CJK 校验判回滚，而回滚本身
@@ -1980,14 +2088,23 @@ function startDomTranslator(opts) {
       return true;
     }
 
+    if (fromCache) drainOwnedWrites();
     writing = true;
-    const ok = writeInto(el, toks);
-    endWrite();
+    let ok = false;
+    try { ok = writeInto(el, toks); } finally {
+      endWrite();
+      if (!ok) rollback();
+    }
     // 失败必须整体回滚：writeInto 是逐层写的，返回 false 时前面的兄弟节点已经是中文了。
     // 不回滚就会留下「使用 this mod now」这种夹生文本，而且译文已进缓存，2 秒重扫也不会再修。
-    if (!ok) { rollback(); return false; }
+    if (!ok) return false;
     // 写完必须真的有中文，否则回滚：宁可整块留英文，也不要留一坨半英半中被反复重翻
     if (!CJK.test(el.textContent || '')) { rollback(); return false; }
+    if (fromCache) {
+      const textNodes = new Set(allText);
+      finishOwnedWrites((change) => change.type === 'characterData' && textNodes.has(change.target));
+      for (const [nd, before] of backup) rememberTextWrite(nd, before, el);
+    }
     return true;
   }
 
@@ -2104,7 +2221,7 @@ function startDomTranslator(opts) {
     return false;
   }
 
-  function applyUnit(el, zh, map, slots, gate) {
+  function applyUnit(el, zh, map, slots, gate, fromCache) {
     if (!zh || zh === (el.textContent || '')) return false;
     // 译文里的伪标签 id 必须配对：<i1>a</i2> 回填会把槽位错到另一段，
     // 宁可不贴（保持英文），也不能把两块内容缝在一起
@@ -2119,7 +2236,7 @@ function startDomTranslator(opts) {
     if (gate && !coolIfPingPong(el, gate.key, gate.kind)) return false;
     // ① 优先原地回填：结构一个节点都不动（React 安全），链接与样式也天然保住
     if (slots && slots.length > 0) {
-      if (applyInPlace(el, zh, slots)) {
+      if (applyInPlace(el, zh, slots, fromCache)) {
         el.setAttribute('data-zh-block', '1');
         el.removeAttribute('data-zh-key');
         scheduleSave();
@@ -2147,6 +2264,8 @@ function startDomTranslator(opts) {
     if (!frag) return false;
     const txt = frag.textContent || '';
     if (!CJK.test(txt)) return false;         // 模型返回原文/空白 → 不动 DOM
+    const before = fromCache ? Array.from(el.childNodes) : null;
+    if (fromCache) drainOwnedWrites();
     writing = true;
     try {
       el.setAttribute('data-zh-block', '1');
@@ -2156,6 +2275,10 @@ function startDomTranslator(opts) {
     } catch (e) {
       endWrite();
       return false;
+    }
+    if (fromCache) {
+      finishOwnedWrites((change) => change.type === 'childList' && change.target === el);
+      ownedBlocks.set(el, { before, after: el.innerHTML, parent: el.parentNode });
     }
     endWrite();
     scheduleSave();
@@ -2259,6 +2382,10 @@ function startDomTranslator(opts) {
   let staleRound = 0;
   let staleTimer = null;
 
+  function containsRestoredName(slots) {
+    return isRestoredName && slots.some((slot) => slot.k === 't' && isRestoredName(slot.node.nodeValue.trim()));
+  }
+
   function processBlock(el) {
     if (!el || !el.isConnected) {
       // F-023-38（2026-12-09）：这里以前只记一笔就放弃 —— 而 `stale` 恰恰是
@@ -2298,6 +2425,10 @@ function startDomTranslator(opts) {
 
     const { src, map, slots } = serialize(el);
     if (!src) { noteSkip('block', 'empty', '', el); return false; }
+    if (typeof containsRestoredName === 'function' && containsRestoredName(slots)) {
+      noteSkip('block', 'restored-name', src, el);
+      return 'nodelevel';
+    }
     // F-023-58：整块就是我们的通知文案 —— 真机序列化形态是 `<i1>连接正常（模型：…</i1>`
     // （translator.log 20:46:04 dom half candidates 里就是这一条）。必须在**切片/入队之前**挡：
     // 同一块里排在前面的兄弟文本（勾号、动作按钮）会先触发块级翻译，把我们的文案
@@ -2367,15 +2498,16 @@ function startDomTranslator(opts) {
 
     // 词库优先（0 token）。块级串带伪标签时，词库里存的往往是纯文本原文
     // （更新日志/简介都是这样）→ 去掉标签再查一次，命中就直接换，不调模型
-    let hit = lookup(src);
+    const provenance = {};
+    let hit = lookup(src, provenance);
     if (!hit) {
       // 被 JSON 包了一层的标题（["LogicMods Load Order"]）：去掉壳再查词库，省一次模型调用
       const bare = shellInner(src);
-      if (bare && bare !== src) hit = lookup(bare);
+      if (bare && bare !== src) hit = lookup(bare, provenance);
     }
     if (!hit && /<i\d+>/.test(src)) {
       const plain = normText(src.replace(/<\/?i\d+>/g, '').replace(/\{\{\d+\}\}/g, ''));
-      if (plain && plain !== src) hit = lookup(plain);
+      if (plain && plain !== src) hit = lookup(plain, provenance);
     }
     // 命中词库/缓存就立刻换。换不上（例如整块被一个 span 包住、译文只是纯文本）
     // 时若有内联子元素，就退回节点级逐段写 —— 否则这类块会永远停在英文
@@ -2403,7 +2535,7 @@ function startDomTranslator(opts) {
       // 上能把 renderer 一个核吃满（Vortex 2.9.0 更新下载实测卡死）。同一元素+同一原文
       // 反复回填超过上限就判定拉锯，打跳过标记彻底退出。
       if (!coolIfPingPong(el, src, 'block')) { noteSkip('block', 'pingpong', src, el); return false; }
-      const done = applyUnit(el, hit, map, slots);
+      const done = applyUnit(el, hit, map, slots, null, provenance.fromCache);
       if (done) noteHit(src);
       else noteSkip('block', 'degrade:apply-failed', src, el);
       return done ? true : fallback(hit);
@@ -2431,12 +2563,18 @@ function startDomTranslator(opts) {
     // 长块素材采集：切片是碎句，整段才是词表要的 —— 采整块原文，不采切片
     collectBlockPlain(src);
     let all = true;
+    let fromCache = false;
     const got = [];
     for (const p of parts) {
       // 纯标签/纯符号片：不需要翻译，原样留在结果里
       if (!okUnit(p)) { got.push(p); continue; }
-      const h = lookup(p);
-      if (h) { got.push(h); noteHit(p); continue; }
+      const provenance = {};
+      const h = lookup(p, provenance);
+      if (h) {
+        fromCache = fromCache || !!provenance.fromCache;
+        got.push(h); noteHit(p); continue;
+      }
+      if (cache[p] === p) { got.push(p); continue; }
       // 某片已经判「不可译」或重试耗尽 → 永远等不到「全部到齐」，整段会一直英文。
       // 这时候降级成逐节点翻译，碎一点但至少有中文。
       const st = failed[p];
@@ -2453,7 +2591,7 @@ function startDomTranslator(opts) {
     live.queued = queue.size;
     if (!all) { noteSkip('block', 'long:pending', src, el); return false; }
     const joined = got.join('');
-    if (applyUnit(el, joined, map, slots, { key: src, kind: 'longblock' })) return true;
+    if (applyUnit(el, joined, map, slots, { key: src, kind: 'longblock' }, fromCache)) return true;
     // F-023-33（2026-12-09 真机实证）：这里以前是 `return applyUnit(...)` —— 成功 true、
     // 失败 false。而 handleTextNode 尾部是 `if (r !== 'nodelevel') return r;`，
     // 返回 false 等于把这个文本节点直接丢掉；同块后面的兄弟因为 visited 已命中，
@@ -2517,6 +2655,7 @@ function startDomTranslator(opts) {
   /** 贴名的译文（kill switch 内检，D3） */
   function namePasteOf(t) {
     if (cfg && cfg.domWriteNames === false) return null;
+    if (typeof isRestoredName === 'function' && isRestoredName(t)) return null;
     if (!nameTranslationOf) return null;
     try { return nameTranslationOf(t); } catch (e) { return null; }
   }
@@ -2534,13 +2673,17 @@ function startDomTranslator(opts) {
   /** 贴名主路径：只写 nodeValue，不碰状态库、不写 domCache（D1），
    *  与词库/缓存命中共用 coolIfPingPong（拉锯熔断单一实现）。 */
   function handleNameNode(node, raw, t, el) {
+    if (typeof isRestoredName === 'function' && isRestoredName(t)) return false;
     const zn = namePasteOf(t);
     // 名字闸门认得出这是模组名、cache.json 里却没有合格译文 → 这行会一直是英文，
     // 而且不进模型（D1/D2 的既定行为）。以前到这里就结束，是「想修也无处可修」的一类；
     // F-023-36 起请求状态层补翻一次（不写 domCache，译文仍走 cache.json 验收），
     // 翻成后下一轮扫描自动贴上。
     if (!zn) {
-      if (requestNameRetranslate) { try { requestNameRetranslate(t); } catch (e) { /* ignore */ } }
+      if (requestNameRetranslate && canRequest()) {
+        const scope = requestScope;
+        try { requestNameRetranslate(t, () => isCurrent(scope) && canRequest(), scope.signal); } catch (e) { /* ignore */ }
+      }
       noteSkip('text', 'name-nopaste', t, el); return false;
     }
     if (!coolIfPingPong(el, t, 'name')) { noteSkip('text', 'pingpong-name', t, el); return false; }
@@ -2566,6 +2709,7 @@ function startDomTranslator(opts) {
     const noNum = stem.replace(/[\s_\-.]+(\d{1,8})$/i, '');
     const noParen = stem.replace(/\s*\([^)]*\)\s*$/, '');
     push(noNum); push(noParen); push(noNum.replace(/\s*\([^)]*\)\s*$/, ''));
+    if (typeof isRestoredName === 'function' && cands.some(isRestoredName)) return false;
     let zn = '';
     let hit = '';
     // F-022-31（0.22）：文件名通道优先走下载链查缓存（`dlname:` 命名空间，落空才单向借裸键），
@@ -2604,7 +2748,8 @@ function startDomTranslator(opts) {
     // kill switch：cfg.domWriteNames === false 时整档回退，一律不贴。
     // 命中后与词库/缓存命中共用同一套拉锯熔断（coolIfPingPong 单一实现）。
     const zn = namePasteOf(t);
-    const hit = zn || lookup(t) || (() => { const b = shellInner(t); return b ? lookup(b) : null; })();
+    const provenance = {};
+    const hit = zn || lookup(t, provenance) || (() => { const b = shellInner(t); return b ? lookup(b, provenance) : null; })();
     if (hit) {
       // 拉锯熔断：命中缓存/词库就会立刻改写，而 React 重渲染又可能把译文还原成英文，
       // 于是「写完→还原→再写」自持循环 —— 每循环一次还要全树重扫，在下载/进度这类
@@ -2617,8 +2762,14 @@ function startDomTranslator(opts) {
       // 该段文字会被吞掉半截，而且结果还会进缓存，重扫也修不回来。
       const next = raw.replace(t, () => hit);
       if (next !== raw) {
-        writing = true; node.nodeValue = next;
-        endWrite(); noteHit(t); scheduleSave(); return true;
+        if (provenance.fromCache) drainOwnedWrites();
+        writing = true;
+        try { node.nodeValue = next; } finally { endWrite(); }
+        if (provenance.fromCache) {
+          finishOwnedWrites((change) => change.type === 'characterData' && change.target === node);
+          rememberTextWrite(node, raw);
+        }
+        noteHit(t); scheduleSave(); return true;
       }
       return false;
     }
@@ -2720,6 +2871,10 @@ function startDomTranslator(opts) {
     if (!t) return false;
     const el0 = node.parentElement;
     if (!el0) return false;
+    if (typeof isRestoredName === 'function' && isRestoredName(t)) {
+      noteSkip('text', 'restored-name', t, el0);
+      return false;
+    }
     if (SKIP_TAGS.has(el0.tagName)) { noteSkip('text', 'skiptag', t, el0); return false; }
     // 文本的直爹就是 PRE/CODE（review4-M3）：折叠即丢换行，根本不送翻
     if (RAW_TAGS.has(el0.tagName)) { noteSkip('text', 'rawtag', t, el0); return false; }
@@ -2791,7 +2946,7 @@ function startDomTranslator(opts) {
     if (!root) return 0;
     // 实时翻译总开关：关掉后不再扫描、不再发请求（已翻内容保留）。
     // 以前 domTranslate 只在启动时判断一次，设置页取消了也不生效。
-    if (cfg && cfg.domTranslate === false) return 0;
+    if (!configEnabled()) return 0;
     // 名字回填表：按 domCache 键数懒重建（译文一写就会变，8 秒一轮重建代价可忽略）
     if (nameFillKey !== cacheSize()) { nameFillKey = cacheSize(); rebuildNameFill(); }
     let walker;
@@ -2859,7 +3014,7 @@ function startDomTranslator(opts) {
 
   /** 属性（悬停提示 / 占位符 / 无障碍标签）*/
   function handleAttrs(root) {
-    if (cfg && cfg.translateAttrs === false) return 0;
+    if (cfg && (cfg.translateAttrs === false || cfg.enabled === false || cfg.domTranslate === false)) return 0;
     let els;
     try { els = root.querySelectorAll(ATTRS.map((a) => `[${a}]`).join(',')); } catch (e) { return 0; }
     // querySelectorAll 只查子孙，root 自己的属性（列表行直接把 title 挂在根节点上）会漏
@@ -2876,6 +3031,10 @@ function startDomTranslator(opts) {
         if (!raw) continue;
         const t = raw.trim();
         if (!t) continue;
+        if (typeof isRestoredName === 'function' && (isRestoredName(t) || isRestoredName(fileStemOf(t)))) {
+          noteSkip('attr', 'restored-name', t, el);
+          continue;
+        }
         // F-023-58：自产通知文案（标题/正文）同样会出现在 title / aria-label 上
         if (selfNoticeOf(t, el)) { noteSkip('attr', 'self-notice', t, el); continue; }
         if (t.length > MAX_LEN) { noteSkip('attr', 'toolong', t, el); continue; }
@@ -2891,11 +3050,17 @@ function startDomTranslator(opts) {
         // typeof 守卫：audit-fix-test 的沙箱只注入部分依赖，未注入时跳过这道检查，
         // 真实模块里 keepSet 恒在，行为不受影响。
         if (typeof keepSet !== 'undefined' && (keepSet.has(t) || keepSet.has(normText(t)))) { noteSkip('attr', 'keep-en', t, el); continue; }
-        const hit = lookup(t);
+        const provenance = {};
+        const hit = lookup(t, provenance);
         if (hit) {
           // 词库命中但被熔断：就地停手，绝不掉进下面的入队分支（审计 ④）——
           // 熔断语义是「这块别再动了」，再送模型白烧调用还破坏熔断账。
-          if (coolIfPingPong(el, t, 'attr')) { el.setAttribute(attr, raw.replace(t, () => hit)); count++; }
+          if (coolIfPingPong(el, t, 'attr')) {
+            const next = raw.replace(t, () => hit);
+            if (provenance.fromCache) writeOwnedAttribute(el, attr, raw, next);
+            else el.setAttribute(attr, next);
+            count++;
+          }
           else noteSkip('attr', 'pingpong', t, el);
         } else if (isTranslatable(t) && cache[t] === undefined && !queueMeta.has(t) && reviveIfVisible(t, el) && !nameKnown(t)) {
           queue.add(t);
@@ -2921,6 +3086,10 @@ function startDomTranslator(opts) {
       // F-023-35：这里的 cache[src] 是直读（不走 lookup），旧缓存里的英文名也要回填，
       // 否则「块级重建」这条路上贴出来的还是 `Luminous Blood Edge 为 EVE 默认剑刃…`。
       const zh = backfillNames(cache[src]);
+      if (onlyBracketWidth(src, zh)) {
+        pendingBySrc.delete(src);
+        continue;
+      }
       if (!zh) {
         if (failed[src]) {
           // 明确失败：清掉入队标记，下一轮重新判定（等 idleRevive 清掉失败计数后会再试）
@@ -2936,12 +3105,12 @@ function startDomTranslator(opts) {
         if (!el || !el.isConnected) { els.delete(el); continue; }
         if (el.getAttribute('data-zh-block') === '1') { els.delete(el); continue; }
         const cur = serialize(el);
-        if (cur.src !== src) {           // 内容变了（虚拟列表复用节点）→ 重新走一遍
+        if (cur.src !== src || containsRestoredName(cur.slots)) {
           els.delete(el);
           try { el.removeAttribute('data-zh-key'); } catch (e) { /* ignore */ }
           continue;
         }
-        if (applyUnit(el, stripShell(src, zh), cur.map, cur.slots, { key: src, kind: 'pending' })) {
+        if (applyUnit(el, stripShell(src, zh), cur.map, cur.slots, { key: src, kind: 'pending' }, true)) {
           n++;
         } else {
           // 回填失败（结构对不齐 / 不在 CONTENT_SEL 不允许重建）：
@@ -2964,7 +3133,7 @@ function startDomTranslator(opts) {
 
   function scheduleFlush(delay) {
     if (flushTimer || flushing || queue.size === 0) return;
-    if (cfg && cfg.enabled === false) return;
+    if (!configEnabled() || modelDown) return;
     flushTimer = setTimeout(flush, delay === undefined ? 250 : delay);
   }
 
@@ -2972,23 +3141,9 @@ function startDomTranslator(opts) {
 
   async function flush() {
     flushTimer = null;
-    if (flushing || queue.size === 0) return;
-    if (cfg && cfg.enabled === false) return;
-    if (cfg && cfg.domTranslate === false) {
-      queue.clear(); queueMeta.clear(); live.queued = 0;
-      // 光清队列不够：这些块身上还留着 data-zh-key，seenText 也记着处理时的文本，
-      // 重新打开实时翻译后会被双重短路，永久不再入队，只能重启 Vortex。
-      for (const els of pendingBySrc.values()) {
-        for (const el of els) {
-          try { el.removeAttribute('data-zh-key'); } catch (e) { /* ignore */ }
-          try { seenText.delete(el); } catch (e) { /* ignore */ }
-        }
-      }
-      pendingBySrc.clear();
-      return;
-    }
+    if (!canRequest() || flushing || queue.size === 0) return;
     if (modelDown) return;
-    flushing = true;
+    const scope = requestScope;
 
     const lanes = Math.max(1, Math.min(10, cfg.concurrency || 5));
     // 取样基准：决定「一次从队列取多少条待翻」（cap 在下面算），**不是实际送翻的每组条数**。
@@ -3010,7 +3165,11 @@ function startDomTranslator(opts) {
     // F-023-40：每批取样前重算一次可见性/焦点（1 秒节流），保证本批先喂当前屏幕
     try { refreshQueuePriority(false); } catch (e) { /* ignore */ }
     const sorted = Array.from(queue)
-      .filter((t) => { if (cache[t] === undefined) return true; stale.push(t); return false; })
+      .filter((t) => {
+        if (cache[t] === undefined && !(isRestoredName && isRestoredName(t))) return true;
+        stale.push(t);
+        return false;
+      })
       .sort((a, b) => compareQueueOrder(a, b, queueMeta));
     stale.forEach((t) => { queue.delete(t); queueMeta.delete(t); });
     const items = sorted.slice(0, Math.min(sorted.length, cap));
@@ -3021,10 +3180,15 @@ function startDomTranslator(opts) {
     const t0 = Date.now();
     // 真正的「正在翻译」由 core 在每组发出时回调，不再是整批 54 条一起挂 30 秒
     const inflightMap = new Map();
+    const startedAt = new Map();
     const onGroup = (ev) => {
-      if (!ev || !Array.isArray(ev.idxs)) return;
+      if (!isCurrent(scope) || !ev || !Array.isArray(ev.idxs)) return;
       if (ev.type === 'start') {
-        for (const i of ev.idxs) inflightMap.set(i, { text: labelOf(items[i]), start: Date.now() });
+        for (const i of ev.idxs) {
+          const start = Date.now();
+          startedAt.set(i, start);
+          inflightMap.set(i, { text: labelOf(items[i]), start });
+        }
       } else {
         for (const i of ev.idxs) inflightMap.delete(i);
       }
@@ -3038,49 +3202,65 @@ function startDomTranslator(opts) {
     let ok = 0, refused = 0, failedN = 0, noopN = 0;
     const failSamples = [];
     const recentAt = (i, res) => {
+      if (!isCurrent(scope)) return;
       const okk = res && res !== items[i];
       // 单条耗时用这一组真正发出去的时间算，不再拿整批开始时间（面板上会显示成 30 秒）
-      const st = inflightMap.get(i);
-      const ms = st ? Date.now() - st.start : Date.now() - t0;
+      const ms = Date.now() - (startedAt.get(i) || t0);
       live.recent.unshift({ text: labelOf(items[i]), zh: okk ? labelOf(res) : '', ok: !!okk, ms });
       if (live.recent.length > 40) live.recent.length = 40;
     };
 
+    flushing = true;
     try {
+      if (items.length === 0) {
+        applyPending();
+        return;
+      }
       const res = typeof translateConcurrently === 'function'
-        ? await translateConcurrently(cfg, cache, items, lanes, null, 'html', (i, _src, zh) => recentAt(i, zh), onGroup)
-        : await translateBatch(cfg, cache, items, 'html');
+        ? await translateConcurrently(requestConfig(scope), cache, items, lanes, null, 'html', null, onGroup)
+        : await translateBatch(requestConfig(scope), cache, items, 'html');
+      if (!isCurrent(scope)) return;
 
       const now = Date.now();
       const echoSamples = [];
+      const responseError = (res && res.__err) || '';
       items.forEach((t, i) => {
-        if (res[i] && res[i] !== t) {
-          const zh = backfillNames(stripShell(t, res[i]));
+        if (isRestoredName && isRestoredName(t)) return;
+        const rejected = !!(res && res._rejects && res._rejects.has(t));
+        const result = rejected ? null : res && res[i];
+        if (result && result !== t) {
+          const zh = backfillNames(stripShell(t, result));
           // 译文里一个中文都没有 = 模型只改了大小写/标点，不是翻译。
           // 这种值进缓存后 enqueue 会认为「已翻」永不重送，界面就永久停在英文。
           if (!CJK.test(zh)) {
             const pv = failed[t];
             failed[t] = Math.min((pv && pv > 0 ? pv : 0) + 1, MAX_TRY + 1);
             lastFail.set(t, Date.now()); failedN++; failSamples.push(String(t).slice(0, 50));
+            recentAt(i, null);
             return;
           }
           cache[t] = zh;
           delete failed[t]; lastFail.delete(t); reviveCount.delete(t); ok++;
+          recentAt(i, zh);
           return;
         }
-        if (res[i] === t) {
+        recentAt(i, null);
+        const isNoop = result === t && !!(res._noop && res._noop.has(t));
+        if (result === t && (!responseError || isNoop)) {
           // 模型原样返回有两种：①真「这条没得翻」（专名、品牌名）②我们的格式校验拒收
           // （占位符丢了 / 伪标签不配对 / BBcode 坏了 / 长文漏译）。后者是输出不合规，
           // 值得重试；以前两类都按「照抄」处理，第二次就判 -1 永久封杀，用户看到「这段永远不翻」。
-          const isNoop = !!(res && res._noop && res._noop.has(t));
-          const rejected = !!(res && res._rejects && res._rejects.has(t));
           // 用户 2026-12-08 22:34：「一直看到一个一个把 Steam 这个单词送去翻译」。
           // `<i1>Steam</i1>` 这类**模型已判定无需翻译**的串，以前既不算成功也不进缓存，
           // 只记成 refused 累加失败计数 —— 页面一重渲染就重新入队再送一次，日志里
           // 每 2 秒一条 `untranslatable` 就是这么刷出来的，白烧调用还不算完。
           // 正确做法：把「原文」写进缓存。enqueue 见 cache 命中直接 return，从此不再送。
-          if (isNoop && !rejected) {
+          if (isNoop) {
             cache[t] = t;
+            if (/^[A-Z]+$/.test(t) || (/^[A-Z][a-zA-Z]*$/.test(t) && opts.upperBrands?.has(t.toLowerCase()))) {
+              const known = cache._noopTerms || (cache._noopTerms = []);
+              if (!known.includes(t)) known.push(t);
+            }
             // F-023-01（2026-12-09 审计）：写缓存之后必须把队列里的副本清掉。
             // 真机证据（v0.22.0 部署后）：
             //   15:49:33.312 noop learned {"n":1,"sample":["<i1>Steam</i1>"]}
@@ -3097,11 +3277,7 @@ function startDomTranslator(opts) {
             return;
           }
           const prev = failed[t];
-          // 拒收（占位符丢了 / 伪标签坏了 / BBCode 坏了）= 输出不合规，与网络失败同权重累加，
-          // 有上界（MAX_TRY+1 后永久放弃）；只有「真照抄」才可能升级成 UNTRANSLATABLE。
-          failed[t] = rejected
-            ? Math.min((prev && prev > 0 ? prev : 0) + 1, MAX_TRY + 1)
-            : (reviveCount.get(t) > 0 || (prev && prev > 0)) ? UNTRANSLATABLE : 1;
+          failed[t] = (reviveCount.get(t) > 0 || (prev && prev > 0)) ? UNTRANSLATABLE : 1;
           lastFail.set(t, Date.now()); refused++;
           if (echoSamples.length < 3) echoSamples.push(String(t).slice(0, 40));
           return;
@@ -3111,6 +3287,7 @@ function startDomTranslator(opts) {
         failed[t] = Math.min((prev && prev > 0 ? prev : 0) + 1, MAX_TRY + 1);
         lastFail.set(t, Date.now()); failedN++; failSamples.push(String(t).slice(0, 50));
       });
+      live.queued = queue.size;
       live.ok += ok;
       live.fail += failedN;
       // noop（判定无需翻译）计入「命中」而不是「模型翻译」：结果就是原文，没有任何译文产出。
@@ -3137,7 +3314,7 @@ function startDomTranslator(opts) {
         // 带上原因：refused=模型照抄原文；null=请求/解析失败（err 里是真实异常）
         logBatchWarn({
           ok, refused, echo: echoSamples, nullN: failedN, nullSample: failSamples.slice(0, 3),
-          err: (res && res.__err) || '',
+          err: responseError,
         });
       }
 
@@ -3152,6 +3329,7 @@ function startDomTranslator(opts) {
       // 这里按 noop 集合把对应记录改成灰字「无需翻译」，别再冒充失败。
       if (res && res._noop && res._noop.size) {
         for (const n of res._noop) {
+          if (!items.includes(n) || cache[n] !== n) continue;
           const lab = labelOf(n);
           for (const it of live.recent) {
             if (it && it.text === lab && !it.noop) {
@@ -3166,9 +3344,13 @@ function startDomTranslator(opts) {
 
       // 回填（块级）+ 节点级命中
       writing = true;
-      const ap = applyPending();
-      if (ok > 0) { walk(document.body); handleAttrs(document.body); }
-      endWrite();
+      let ap;
+      try {
+        ap = applyPending();
+        if (ok > 0) { walk(document.body); handleAttrs(document.body); }
+      } finally {
+        endWrite();
+      }
       if (ok > 0 || noopN > 0) scheduleSave();
       // noop 必须留痕且带样本：只报个 n 等于没报（用户问"哪几条被送去翻了"时查不出来）
       if (noopN > 0) {
@@ -3184,15 +3366,18 @@ function startDomTranslator(opts) {
       // 与 translateBatch 的 batchErr、translateConcurrently 的 lastErr 统一为 600：
       // 同一条链只留一个存储口径，标记必须完整送到诊断层。
       // 显示层已有 apiErrHint(...).slice(0,120)，这里不必再压短（存储层要留全标记）。
-      live.lastErr = (failedN > 0 && res && res.__err) ? String(res.__err).slice(0, 600) : '';
+      live.lastErr = (failedN > 0 && responseError) ? String(responseError).slice(0, 600) : '';
       log('info', 'dom batch', { ok, refused, pending: queue.size, groups: live.per });
     } catch (e) {
+      if (!isCurrent(scope)) return;
       log('warn', 'dom flush failed', String(e).slice(0, 140));
+      live.lastErr = String((e && e.message) || e).slice(0, 600);
       live.inflight = [];
       // 整批抛错（模型挂了 / 网络断 / 参数错）时不能把条目丢掉，
       // 否则这批内容永远停在英文 —— 之前就是这里把条目吞了
       let lost = 0;
       for (const t of items) {
+        if (cache[t] !== undefined) continue;
         const prev = failed[t];
         failed[t] = Math.min((prev && prev > 0 ? prev : 0) + 1, MAX_TRY + 1);
         lastFail.set(t, Date.now());
@@ -3218,9 +3403,60 @@ function startDomTranslator(opts) {
         log('warn', 'model unreachable (batch threw), retries paused until probe passes');
       }
     } finally {
-      flushing = false;
-      if (queue.size > 0) scheduleFlush(150);
+      if (scope === requestScope) {
+        flushing = false;
+        live.inflight = [];
+        live.groups = 0;
+        if (queue.size > 0) scheduleFlush(150);
+      }
     }
+  }
+
+  function syncConfig(force) {
+    const enabled = configEnabled();
+    if (!force && enabled === domEnabled) return enabled;
+    const oldScope = requestScope;
+    domEnabled = enabled;
+    requestScope = new AbortController();
+    oldScope.abort();
+    discardedWork += queue.size + live.inflight.length + harvestPool.size + (probing ? 1 : 0);
+    clearTimeout(flushTimer); flushTimer = null;
+    clearTimeout(harvestTimer); harvestTimer = null;
+    clearTimeout(prioTimer); prioTimer = null;
+    clearTimeout(staleTimer); staleTimer = null;
+    clearTimeout(afterWriteTimer); afterWriteTimer = null;
+    for (const key of harvestPool) harvestTried.delete(key);
+    harvestPool.clear();
+    queue.clear();
+    queueMeta.clear();
+    for (const els of pendingBySrc.values()) {
+      for (const el of els) {
+        try { el.removeAttribute('data-zh-key'); } catch (e) { /* ignore */ }
+        seenText.delete(el);
+      }
+    }
+    pendingBySrc.clear();
+    sweepPass.clear();
+    flushing = false;
+    probing = false;
+    modelDown = false;
+    downStreak = 0;
+    live.modelDown = false;
+    live.queued = 0;
+    live.inflight = [];
+    live.groups = 0;
+    live.lastErr = '';
+    resumeNode = null;
+    staleHits = 0;
+    staleRound = 0;
+    docDirty = true;
+    const now = Date.now();
+    if (now - discardLogAt >= 5000) {
+      log('info', 'dom request scope reset', { enabled, discarded: discardedWork });
+      discardLogAt = now;
+      discardedWork = 0;
+    }
+    return enabled;
   }
 
   if (saveCollect) {
@@ -3258,13 +3494,17 @@ function startDomTranslator(opts) {
     }, gap);
   }
 
+  ownershipObserver = new MutationObserver(invalidateOwnedWrites);
+  ownershipObserver.observe(document.body, {
+    subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ATTRS,
+  });
   const mo = new MutationObserver((muts) => {
     if (writing) { pendingAfterWrite = true; docDirty = true; return; }
     // 实时翻译总开关的直调路径闸门：walk() 第 971 行有这道判断，但观察器这条不过，
     // 于是「启动时开着、后来在设置页关掉」之后，已存在文本节点的 characterData 改动、
     // 以及给新元素设 textContent（React 最常见的更新模式）产生的新文本节点，
     // 仍会被词库翻译 —— 开关名不副实。这里补上同一道闸门，顺带拦 cfg.enabled。
-    if (cfg && (cfg.domTranslate === false || cfg.enabled === false)) return;
+    if (!syncConfig()) return;
     docDirty = true;
     let dirty = 0;
     for (const m of muts) {
@@ -3306,16 +3546,19 @@ function startDomTranslator(opts) {
 
   // 启动时立刻同步扫一遍（不等定时器，避免首屏闪英文）
   writing = true;
-  walk(document.body);
-  handleAttrs(document.body);
-  endWrite();
+  try {
+    walk(document.body);
+    handleAttrs(document.body);
+  } finally {
+    endWrite();
+  }
   scheduleFlush(250);
 
   // 周期性全页重扫：兜住虚拟滚动（列表复用 DOM 只改文字不一定触发 childList）与新的缓存命中
   const rescan = setInterval(() => {
-    if (writing || flushing) return;
-    if (cfg && cfg.enabled === false) return;
+    if (!syncConfig() || writing || flushing) return;
     if (queue.size > 0) scheduleFlush(200);
+    scheduleHarvest();
     live.pingPong = pingPong;         // 面板可看：被拉锯熔断的节点数 / 当前补扫档位 / 扫描被截断次数
     live.burst = burst;
     live.walkTruncated = walkTruncated;
@@ -3327,6 +3570,7 @@ function startDomTranslator(opts) {
     try {
       const n = walk(document.body) + handleAttrs(document.body) + applyPending();
       if (n > 0) scheduleSave();
+      if (queue.size > 0) scheduleFlush(200);
     } catch (e) { /* ignore */ }
   }, 2000);
   if (rescan && rescan.unref) rescan.unref();
@@ -3335,8 +3579,8 @@ function startDomTranslator(opts) {
   // 加上「可见即复活」，实际效果是「永远在重试」——必失败的条目每 10 秒烧一次调用。
   // 现在只有一条规则：可重试失败按 BACKOFF 退避，最多 MAX_TRY 次；不可译(-1) 永不自动重试。
   const retrySweep = setInterval(() => {
+    if (!syncConfig()) return;
     if (modelDown || flushing || queue.size > 0) return;
-    if (cfg && cfg.enabled === false) return;
     const now = Date.now();
     const ready = [];
     for (const k of Object.keys(failed)) {
@@ -3363,22 +3607,29 @@ function startDomTranslator(opts) {
   // 探活：挂机期间每 2 分钟发一条短文本。恢复后只复活「暂态失败」（1..MAX_TRY），
   // 不动不可译(-1) 和已放弃的 —— 以前这里整表清空，等于把刚判死的又全都放回去。
   const probe = setInterval(async () => {
-    if (!modelDown || typeof translateBatch !== 'function') return;
+    if (!canRequest() || !modelDown || probing || typeof translateBatch !== 'function') return;
+    const sample = 'Download missing mods';
+    const scope = requestScope;
+    probing = true;
     try {
-      const r = await translateBatch(cfg, {}, ['Download missing mods'], 'html');
-      if (r && r[0] && CJK.test(String(r[0]))) {
+      const r = await translateBatch(requestConfig(scope), {}, [sample], 'html');
+      if (!isCurrent(scope)) return;
+      if (r && r[0] && !(r._rejects && r._rejects.has(sample)) && CJK.test(String(r[0]))) {
         modelDown = false;
         live.modelDown = false;
+        downStreak = 0;
         let revived = 0;
         for (const k of Object.keys(failed)) {
           if (k === '_ver') continue;
           if (failed[k] > 0 && failed[k] <= MAX_TRY) { delete failed[k]; revived++; }
         }
         if (saveFail) saveFail(failed);
-        if (revived > 0) docDirty = true;   // 同上：探活恢复后要有一次重扫才会真正重试
+        docDirty = true;
+        scheduleFlush(120);
         log('info', 'model probe passed', { revived });
       }
     } catch (e) { /* 下轮再试 */ }
+    finally { if (scope === requestScope) probing = false; }
   }, 120000);
   if (probe && probe.unref) probe.unref();
 
@@ -3397,50 +3648,71 @@ function startDomTranslator(opts) {
    * 这些条目**永远不会再送翻**。结果就是用户点了「清空」，屏幕上那条错的还是错的，
    * 以为按钮没生效。（实测：Luminous 血迹之刃 → looksChinese 返回 true）
    *
-   * map：译文 → 原文（清空前从 domCache 反查出来的表）。只做整段全等替换，不做子串替换，
-   * 避免把正文里偶然相同的片段改坏。还原后置脏重扫，英文重新走正常翻译流程。
+    * 每条记录属于实际写过的节点或属性。所有权在宿主重写或移除时失效，还原前也检查完整现值。
    */
-  function revertByMap(map) {
-    if (!map || typeof map.get !== 'function' || map.size === 0) return 0;
+  function revertByMap() {
+    syncConfig(true);
+    drainOwnedWrites();
     let n = 0;
     writing = true;
     try {
+      for (const el of document.body.querySelectorAll('[data-zh-block="1"]')) {
+        const record = ownedBlocks.get(el);
+        if (!record) continue;
+        ownedBlocks.delete(el);
+        if (record.parent !== el.parentNode || record.after !== el.innerHTML) continue;
+        try {
+          el.replaceChildren(...record.before);
+          clearBlockMark(el);
+          n++;
+        } catch (e) { /* ignore */ }
+      }
       let walker = null;
       try { walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null); } catch (e) { walker = null; }
       if (walker) {
         let nd;
         while ((nd = walker.nextNode())) {
-          const raw = nd.nodeValue;
-          if (!raw) continue;
-          const t = raw.trim();
-          if (!t) continue;
-          const back = map.get(t);
-          if (back === undefined || back === t) continue;
-          try { nd.nodeValue = raw.replace(t, () => back); n++; } catch (e) { /* ignore */ }
+          const record = ownedText.get(nd);
+          if (!record) continue;
+          ownedText.delete(nd);
+          if (record.parent !== nd.parentNode || record.after !== nd.nodeValue) continue;
+          try {
+            nd.nodeValue = record.before;
+            if (record.block) clearBlockMark(record.block);
+            n++;
+          } catch (e) { /* ignore */ }
         }
       }
       let els = [];
-      try { els = document.querySelectorAll(ATTRS.map((a) => '[' + a + ']').join(',')); } catch (e) { els = []; }
-      for (let i = 0; i < els.length; i++) {
-        const el = els[i];
-        for (const attr of ATTRS) {
-          const raw = el.getAttribute(attr);
-          if (!raw) continue;
-          const t = raw.trim();
-          if (!t) continue;
-          const back = map.get(t);
-          if (back === undefined || back === t) continue;
-          try { el.setAttribute(attr, raw.replace(t, () => back)); n++; } catch (e) { /* ignore */ }
+      try { els = document.body.querySelectorAll(ATTRS.map((a) => '[' + a + ']').join(',')); } catch (e) { els = []; }
+      for (const el of [document.body, ...els]) {
+        const attrs = ownedAttrs.get(el);
+        if (!attrs) continue;
+        ownedAttrs.delete(el);
+        for (const [attr, record] of attrs) {
+          if (record.parent !== el.parentNode || record.after !== el.getAttribute(attr)) continue;
+          try { el.setAttribute(attr, record.before); n++; } catch (e) { /* ignore */ }
         }
       }
     } finally {
       endWrite();
       docDirty = true;
     }
+    if (n > 0 || invalidatedWrites > 0) {
+      log('info', 'cached DOM reverted', { restored: n, invalidated: invalidatedWrites });
+      invalidatedWrites = 0;
+    }
     return n;
   }
 
+  function clearBlockMark(el) {
+    el.removeAttribute('data-zh-block');
+    el.removeAttribute('data-zh-key');
+    seenText.delete(el);
+  }
+
   function kick(reason) {
+    if (!syncConfig()) return 0;
     let revived = 0;
     if (modelDown) {
       modelDown = false;
@@ -3462,7 +3734,7 @@ function startDomTranslator(opts) {
   }
 
   log('info', 'dom translator started', { dict: Object.keys(lex).length, cache: Object.keys(cache).length, mode: 'block' });
-  return { kick, revertByMap };
+  return { kick, revertByMap, syncConfig };
 }
 
 // fileStemOf 导出：index.js 的 fileBaseName 已改为调它（同一判据只允许一份实现）。

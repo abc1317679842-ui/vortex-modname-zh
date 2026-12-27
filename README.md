@@ -3,11 +3,11 @@
 把 [Vortex](https://www.nexusmods.com/site/mods/1)（Nexus Mods 官方的模组管理器）变成中文的。
 一个扩展搞定，不依赖任何第三方中文包。
 
-![version](https://img.shields.io/badge/version-0.24.0-blue)
+![version](https://img.shields.io/badge/version-0.25.0-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT%20%2B%20CC%20BY--NC--SA-green)
 
-> 界面汉化 6372 条（语言包实际写入条数，可在 `%APPDATA%\Vortex\locales\zh\_vortex-modname-zh.json` 的 `entries` 字段核对）/ 游戏固定译名 759 条 / 模组名、合集名、更新日志走 AI 翻译 / Vortex 新版浏览页（Browse）的筛选、排序、分页、模组详情也已中文化
+> 界面汉化 6536 条（语言包实际写入条数，可在 `%APPDATA%\Vortex\locales\zh\_vortex-modname-zh.json` 的 `entries` 字段核对）/ 游戏固定译名 753 条 / 模组名、合集名、更新日志走 AI 翻译 / Vortex 新版浏览页（Browse）的筛选、排序、分页、模组详情也已中文化
 
 📦 **本扩展也已发布到 Nexus Mods：[Vortex Full Chinese Localization - AI Mod Name Translation](https://www.nexusmods.com/site/mods/2475)**
 
@@ -50,7 +50,7 @@
 
 | 层 | 管什么 | 代价 |
 |---|---|---|
-| **语言包接管** | 菜单、按钮、设置项、对话框 | 6185 条词库写进 i18next 最高优先级目录，**0 网络 0 token** |
+| **语言包接管** | 菜单、按钮、设置项、对话框 | 6536 条词库写进 i18next 最高优先级目录，**0 网络 0 token** |
 | **DOM 实时翻译** | 扩展硬编码文案、第三方扩展页面标题、游戏卡片名 | 渲染时同步替换，词库命中 0 token，没命中才送模型 |
 | **AI 长文本** | 模组名、合集名、更新日志、模组简介 | 任意 OpenAI 兼容接口：本地 LM Studio / Ollama，或云端 |
 
@@ -72,7 +72,7 @@
 | **界面** | 菜单、按钮、对话框、设置项、提示语 —— 全部中文 |
 | **浏览页（Browse）** | Vortex 新版的模组浏览页：筛选、排序、分页、模组详情、手动安装这些按钮与选项，以及「N results」「Go to page N」这类运行时拼出来的提示 |
 | **扩展页面** | 第三方扩展注册的页面标题（含 `["LogicMods Load Order"]` 这种 JSON 壳）、硬编码文案 |
-| **游戏列表** | 759 条固定中文名（Vortex 联网后支持 600+ 款，未收录的走模型兜底），命中即 0 token |
+| **游戏列表** | 753 条固定中文名（Vortex 联网后支持 600+ 款，未收录的走模型兜底），命中即 0 token |
 | **模组 / 合集** | 模组名、合集名、合集介绍、安装说明 |
 | **更新日志** | 长文分段翻译，几千字符也能翻完 |
 | **实时通知** | `8 mod updates available`、`Downloading xxx` 这类运行时拼出来的串 |
@@ -248,7 +248,11 @@ AI 会自己判断路径、检查进程、解压、告诉你下一步。你只�
 
 **装了两个中文包，只有一个生效**
 Vortex 的 i18n 只认一份来源。装本扩展前建议先把别的中文包卸掉。
-本扩展接管时会把别人的 `common.json` 备份到 `locales/zh.backup-*`，点「移除接管」能还原。
+接管前会备份外部语言包。移除时只恢复来源可核实的文件。旧备份缺少接管记录时，扩展会保留现场并提示冲突。
+
+**怎样保留自己的模组名？**
+
+右键「固定当前名字」可保留当前显示名。希望一直显示英文时，选「保留英文」。想重新翻译，先「取消保留英文」。只补缺会跳过已经还原的模组，旧下载记录仅在有可靠原名时还原。
 
 **怎么还原成英文**
 设置 → 模组名汉化 → 「还原全部英文名」。语言包那栏点「移除接管（还原）」。

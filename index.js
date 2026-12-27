@@ -362,6 +362,7 @@ let domKickRef = null;   // DOM 层的 kick：手动翻译时立刻解除「模�
 // 不接这一下，「清空」只删 JSON、屏幕不动，而且重扫时中文被判 has-cjk 跳过、永不重翻
 // —— 用户点了按钮看到「还是那条错的」，以为没生效（2026-12-09 实测）。
 let domRevertRef = null;
+let domSyncConfigRef = null;
 // pruneDomCacheNames 的有界重试计数（启动竞态下状态树还没就绪时用）。
 // 必须在这里声明：以前只写了 `domCachePruneTries++` / `= 0`（非严格模式下那是隐式全局），
 // 于是「第一次就读」的启动竞态路径抛 ReferenceError，被 startDomRef 的 catch 吞成一条 warn，
@@ -459,6 +460,7 @@ function log(level, msg, meta) {
 function useDataDir(dir) {
   if (!dir || dir === DATA_DIR) return;
   DATA_DIR = dir;
+  if (typeof restoredRows !== 'undefined') restoredRows = null;
   CONFIG_PATH = path.join(dir, 'config.json');
   CACHE_PATH = path.join(dir, 'cache.json');
   DOM_CACHE_PATH = path.join(dir, 'domCache.json');
@@ -476,6 +478,12 @@ function useDataDir(dir) {
   GATE_SHOWN_PATH = path.join(dir, 'gate-shown.json');
   USER_KEEP_PATH = path.join(dir, 'userKeep.json');
   FIXED_PATH = path.join(dir, 'fixed.json');
+  fixedLoaded = false;
+  legacyMarker = null;
+  legacyMarkerDirty = false;
+  pendingLegacyKeys = [];
+  fixedReadWarning = false;
+  clearFixedReadRetry();
   try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { /* ignore */ }
 }
 
@@ -1185,7 +1193,7 @@ function restoreBrandNames(state) {
     const table = modsRoot[gameId] || {};
     for (const modId of Object.keys(table)) {
       const mod = table[modId];
-      if (!mod) continue;
+      if (!mod || (typeof isFixedMod === 'function' && isFixedMod(modId, gameId))) continue;
       const a = mod.attributes || {};
       const cur = String(a.customFileName || '').trim();
       if (!cur || !CJK.test(cur)) continue;              // 已经是英文/空的不用管
@@ -2301,7 +2309,7 @@ function pruneDomCacheNames() {
   domCachePruneTries = 0;   // 状态就绪：重置计数（之后每次调用都能再重试）
   let gone = 0;
   for (const k of Object.keys(domCache)) {
-    if (k === '_ver') continue;
+    if (k === '_ver' || k === '_noopTerms') continue;
     // G3-②（0.24 修复轮）：含伪标签/占位符的序列化单元是 noop 标记（cleanStaleCache
     // 同款豁免），plain 剥完可能恰好撞上模组名签名表 → 被当模组名条目删掉 =
     // 标记丢失 = 重启后重送模型。序列化单元不是模组名译文（D1 管的是纯文本名）。
@@ -2522,10 +2530,44 @@ let USER_KEEP_PATH = path.join(DATA_DIR, 'userKeep.json');
 let FIXED_PATH = path.join(DATA_DIR, 'fixed.json');
 let userKeepLoaded = false;
 let userKeepArr = [];
+// 一次按模组表建立索引。名单变动或宿主替换表后再算，避免每个 DOM 节点遍历全部模组。
+const keptModIndex = new WeakMap();
+function keptModsFor(table, gameId) {
+  const names = userKeepList();
+  const instances = userKeepList.instances;
+  if (!table || (!names.length && !instances)) return null;
+  const prior = keptModIndex.get(table);
+  if (prior && prior.instances === instances && prior.gameId === gameId && prior.source === names && prior.count === names.length && prior.stamp === keepNameSet) return prior;
+  const wanted = new Set(names.map(normKey));
+  const index = { instances, gameId, source: names, count: names.length, stamp: keepNameSet, ids: new Set(), texts: new Set() };
+  for (const [id, mod] of Object.entries(table)) {
+    if (!mod) continue;
+    const raw = normKey(rawNameOf(mod));
+    if (!raw || (!wanted.has(raw) && !instances?.[restoreKey(gameId, id)])) continue;
+    index.ids.add(id);
+    index.texts.add(raw);
+    const original = normKey(restoreModOriginal(mod));
+    if (original && !CJK.test(original)) index.texts.add(original);
+  }
+  keptModIndex.set(table, index);
+  return index;
+}
+function keptDisplayText(text) {
+  if (!text || (!userKeepList().length && !userKeepList.instances)) return false;
+  const state = safeGetState(contextRef);
+  const root = state?.persistent?.mods;
+  if (!root) return false;
+  const game = activeNameGame(state);
+  const key = normKey(text);
+  return game ? !!keptModsFor(root[game], game)?.texts.has(key)
+    : Object.keys(root).some(g => keptModsFor(root[g], g)?.texts.has(key));
+}
 let keepEnSetRef = null;
 function userKeepList() {
   if (!userKeepLoaded) {
-    userKeepArr = (readJson(USER_KEEP_PATH, {}) || {}).names || [];
+    const saved = readJson(USER_KEEP_PATH, {}) || {};
+    userKeepArr = saved.names || [];
+    userKeepList.instances = saved.instances;
     userKeepLoaded = true;
   }
   return userKeepArr;
@@ -2535,34 +2577,145 @@ function userKeepList() {
 // 语义：这个名字从此冻结在用户手改的样子，翻译/重翻/自愈/缓存同步**全都不碰**。
 // 与「保留英文」（302）的分工：保留英文是「这个名字保持英文原文」，
 // 固定是「这个显示名就是最终样子，什么都别动」——专接用户手改中文名的场景。
-// 键用 **modId**（Vortex 稳定内部 ID）：名字/译文/版本都会变，ID 不会
-// （同 healStaleDisplayNames 的记账键理由）。独立 fixed.json：userKeep 的三个
-// 写入函数都整对象重写 {ver,at,names}，塞新键会被覆盖。
+// 固定身份由 gameId 和 modId 共同决定。旧版字符串在宿主提供游戏表后转换。
+// 多个候选沿用旧保护并标明来源，用户可以只取消其中一个游戏。
+let fixedReadWarning = false;
 let fixedLoaded = false;
 let fixedArr = [];
 function fixedModList() {
   if (!fixedLoaded) {
-    fixedArr = (readJson(FIXED_PATH, {}) || {}).mods || [];
+    const fail = message => {
+      if (!fixedReadWarning && contextRef?.api) {
+        fixedReadWarning = true;
+        log('warn', 'fixed list unavailable', message);
+        notifySticky({ id: 'modname-zh-fixed-read', type: 'error', title: '固定名单读取失败',
+          message: message + '。已暂停相关模组名操作，请检查 fixed.json 的格式和读取权限，恢复备份后重试。' });
+      }
+      throw new Error(message);
+    };
+    const data = readJson(FIXED_PATH, null);
+    if (data == null && typeof fs !== 'undefined' && fs.existsSync(FIXED_PATH)) fail('固定名单读取失败，已保留原文件');
+    const rows = data == null ? [] : data.mods;
+    if (!Array.isArray(rows)) fail('固定名单格式错误，已停止改写');
+    const unique = new Map();
+    for (const entry of rows) {
+      const legacy = typeof entry === 'string' || typeof entry === 'number';
+      if (!legacy && (!entry || typeof entry.gameId !== 'string' || !entry.gameId || entry.modId == null)) {
+        fail('无法识别固定名单条目，已停止改写');
+      }
+      const id = String(legacy ? entry : entry.modId).trim();
+      if (!id) continue;
+      unique.set(JSON.stringify([legacy ? null : entry.gameId, id]), legacy ? id : { ...entry, modId: id });
+    }
+    fixedArr = Array.from(unique.values());
     fixedLoaded = true;
+    if (typeof fixedReadWarning !== 'undefined' && fixedReadWarning) {
+      fixedReadWarning = false;
+      clearFixedReadRetry();
+      dismissFixedNotice('modname-zh-fixed-read');
+    }
   }
   return fixedArr;
 }
-function saveFixedMods(why) {
-  saveJson(FIXED_PATH, { ver: extVerOf(), at: Date.now(), mods: fixedArr }, why);
+function saveFixedMods(why, next = fixedArr) {
+  if (!saveJson(FIXED_PATH, { ver: extVerOf(), at: Date.now(), mods: next }, why)) return false;
+  fixedArr = next;
+  return true;
 }
-function isFixedMod(modId) {
-  const id = String(modId == null ? '' : modId);
-  return !!id && fixedModList().indexOf(id) !== -1;
-}
-function fixModName(modId, on) {
-  const id = String(modId == null ? '' : modId).trim();
-  if (!id) return { fixed: false };
+function migrateFixedMods(state) {
+  const root = state && state.persistent && state.persistent.mods;
+  if (!root) return;
   const list = fixedModList();
-  const at = list.indexOf(id);
-  if (on && at !== -1) return { fixed: true, already: true };
-  if (!on && at === -1) return { fixed: false, already: true };
-  if (on) list.push(id); else list.splice(at, 1);
-  saveFixedMods(on ? 'fixed add' : 'fixed remove');
+  if (!list.some(row => typeof row === 'string')) return;
+  const scoped = list.filter(row => typeof row !== 'string');
+  const games = Object.keys(root);
+  let converted = 0, ambiguous = 0;
+  for (const id of list) {
+    if (typeof id !== 'string') continue;
+    const owners = games.filter(g => Object.prototype.hasOwnProperty.call(root[g] || {}, id));
+    if (!owners.length) { scoped.push(id); continue; }
+    converted++;
+    if (owners.length > 1) ambiguous++;
+    for (const gameId of owners) {
+      if (!scoped.some(x => x.gameId === gameId && x.modId === id)) {
+        scoped.push(owners.length > 1 ? { gameId, modId: id, legacy: true } : { gameId, modId: id });
+      }
+    }
+  }
+  if (!converted) return;
+  const saved = saveFixedMods('fixed migrate', scoped);
+  log(saved ? 'info' : 'warn', 'fixed names by game', { converted, ambiguous, saved });
+}
+/** 老版 fixed.json 只有裸 modId；重号会拆成每个游戏一条 legacy 记录（见 migrateFixedMods）。
+ *  这类用户不打开设置页的「已固定名字」就看不到「请确认」——用现有铃铛提醒一次。
+ *  已提醒过的 legacy 条目记在 fixed-legacy-notice.json，避免每次启动刷屏；条目被取消后不再提示。 */
+let legacyMarker = null;
+let legacyMarkerDirty = false;
+let pendingLegacyKeys = [];
+function dismissFixedNotice(id) {
+  if (pendingNotice?.id === id) pendingNotice = null;
+  try { contextRef.api.dismissNotification(id); } catch (e) { log('warn', 'fixed notice dismiss failed', String(e)); }
+  forgetSelfNotice(id);
+}
+function saveLegacyMarker(keys) {
+  const file = path.join(DATA_DIR, 'fixed-legacy-notice.json');
+  legacyMarker = { keys, open: keys.length > 0, at: Date.now() };
+  legacyMarkerDirty = !saveJson(file, legacyMarker, 'fixed legacy notice');
+  if (legacyMarkerDirty) {
+    log('warn', 'fixed notice marker not persisted', { count: keys.length });
+  }
+}
+function notifyLegacyFixedOnce() {
+  try {
+    const rows = fixedModList().filter(r => r && r.legacy === true);
+    const keys = rows.map(r => JSON.stringify([r.gameId, r.modId]));
+    if (legacyMarkerDirty) saveLegacyMarker(legacyMarker.keys);
+    const marker = legacyMarker || readJson(path.join(DATA_DIR, 'fixed-legacy-notice.json'), null);
+    const oldKeys = Array.isArray(marker?.keys) ? marker.keys : [];
+    const id = 'modname-zh-fixed-legacy';
+    if (!keys.length) {
+      if (marker?.open || pendingLegacyKeys.length) dismissFixedNotice(id);
+      pendingLegacyKeys = [];
+      if (marker?.open || oldKeys.length) saveLegacyMarker([]);
+      return false;
+    }
+    const active = new Set(keys);
+    const retained = oldKeys.filter(k => active.has(k));
+    if (retained.length !== oldKeys.length) saveLegacyMarker(retained);
+    if (keys.every(k => retained.includes(k))) return false;
+    const modCount = new Set(rows.map(r => r.modId)).size;
+    if (pendingNotice?.id === id) pendingNotice = null;
+    const sent = notifySticky({
+      id, type: 'warning', title: '旧固定名需要确认',
+      message: '有 ' + modCount + ' 个旧固定名重号（同一模组 ID 出现在多个游戏），请在设置页「已固定名字」里取消不需要固定的游戏。',
+    });
+    pendingLegacyKeys = sent ? [] : keys;
+    if (sent) saveLegacyMarker(keys);
+    log('info', 'fixed legacy notice', { modCount, queued: !sent });
+    return sent;
+  } catch (e) {
+    log('warn', 'fixed legacy notice fail', String(e));
+    return false;
+  }
+}
+function isFixedMod(modId, gameId) {
+  const id = String(modId == null ? '' : modId);
+  return !!id && fixedModList().some(row => row === id || (row.gameId === gameId && row.modId === id));
+}
+function fixModName(modId, on, gameId) {
+  const id = String(modId == null ? '' : modId).trim();
+  if (!id || (!gameId && (on || gameId !== null))) return { fixed: false, already: true };
+  if (gameId && fixedModList().includes(id)) {
+    migrateFixedMods(safeGetState(contextRef));
+    if (fixedModList().includes(id)) throw new Error('旧固定记录暂时无法按游戏拆分，已保留原记录');
+  }
+  const list = fixedModList();
+  const at = list.findIndex(row => gameId === null ? row === id : row.gameId === gameId && row.modId === id);
+  if (on === (at >= 0)) return { fixed: on, already: true };
+  const next = list.slice();
+  if (on) next.push({ gameId, modId: id }); else next.splice(at, 1);
+  if (!saveFixedMods(on ? 'fixed add' : 'fixed remove', next)) throw new Error('固定名单无法保存，请检查磁盘和目录权限');
+  if (!on && list[at]?.legacy) notifyLegacyFixedOnce();
   return { fixed: on };
 }
 // #36：保留英文判据的只读反查 —— 屏幕上点到的可能是中文译文（或下载行显示串），
@@ -2581,6 +2734,9 @@ function keepRawNameOf(text) {
   return t;
 }
 // 只读：这个名字是否已在保英文词表。不写盘不动缓存 —— #36 条件函数每次开菜单都要调。
+function keepCount() {
+  return userKeepList().length + Object.keys(userKeepList.instances || {}).length;
+}
 function isKeptName(text) {
   const list = userKeepList();
   if (!list.length) return false;   // #36/v14-P2-2：名单空（绝大多数用户）→ 不扫全缓存
@@ -2604,7 +2760,7 @@ function keepNameEn(text, opts) {
   const listNk = normKey(t);
   if (!list.some((x) => normKey(String(x)) === listNk)) list.push(t);
   if (!batched) {
-    saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: list }, 'userKeep add');
+    saveJson(USER_KEEP_PATH, { instances: userKeepList.instances, ver: extVerOf(), at: Date.now(), names: list }, 'userKeep add');
   }
   if (keepEnSetRef) keepEnSetRef.add(t);
   // 新保留的名字要立刻进 keepNameSet（residueWords 豁免）和品牌遮蔽术语（整名不翻）
@@ -2627,8 +2783,9 @@ function keepNameEn(text, opts) {
           const a = mod.attributes || {};
           // 固定名单（0.18）：词表照记，但显示名不还原 —— 固定 = 名字冻结，
           // 保留英文不许把手改的中文名覆盖成英文；要还原先取消固定
-          if (isFixedMod(modId)) continue;
-          if (a.originalName) { dispatch('customFileName', gameId, modId, a.originalName); restored++; }
+          if (isFixedMod(modId, gameId)) continue;
+          const original = restoreModOriginal(mod);
+          if (original && dispatch('customFileName', gameId, modId, original)) restored++;
         }
       }
     } catch (e) { log('error', 'keepName restore', String(e)); }
@@ -2653,7 +2810,7 @@ function keepNameEn(text, opts) {
  */
 function finalizeKeepNamesBatch(names) {
   if (!names || !names.length) return { restored: 0 };
-  saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: userKeepList() }, 'userKeep add batch');
+  saveJson(USER_KEEP_PATH, { instances: userKeepList.instances, ver: extVerOf(), at: Date.now(), names: userKeepList() }, 'userKeep add batch');
   try {
     mergeRuntimeTerms();
   } catch (e) { log('warn', 'rebuild keep names fail', String(e)); }
@@ -2670,8 +2827,9 @@ function finalizeKeepNamesBatch(names) {
         if (!mod || !wanted.has(normKey(rawNameOf(mod)))) continue;
         const a = mod.attributes || {};
         // 固定条目不许还原（与逐条版同一守卫）
-        if (isFixedMod(modId)) continue;
-        if (a.originalName) { dispatch('customFileName', gameId, modId, a.originalName); restored++; }
+        if (isFixedMod(modId, gameId)) continue;
+        const original = restoreModOriginal(mod);
+        if (original && dispatch('customFileName', gameId, modId, original)) restored++;
       }
     }
   } catch (e) { log('error', 'keepName restore batch', String(e)); }
@@ -2703,7 +2861,7 @@ function unkeepName(text, opts) {
   // 重翻会原样退回英文，用户看到的就是「取消了还是英文」。
   // v16 F-v16-04：批量模式只改内存，落盘 / 重建 / 日志由 finalizeUnkeepBatch 一次付清。
   if (!batched) {
-    const unkeptSaved = saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: list }, 'userKeep remove');
+    const unkeptSaved = saveJson(USER_KEEP_PATH, { instances: userKeepList.instances, ver: extVerOf(), at: Date.now(), names: list }, 'userKeep remove');
     try { mergeRuntimeTerms(); } catch (e) { log('warn', 'rebuild keep names fail', String(e)); }
     if (unkeptSaved) log('info', 'name unkept', { name: String(firstName).slice(0, 60), dropped: gone.length, left: list.length });
   }
@@ -2718,7 +2876,7 @@ function unkeepName(text, opts) {
 function finalizeUnkeepBatch(n) {
   if (!n) return 0;
   const list = userKeepList();
-  saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: list }, 'userKeep remove batch');
+  saveJson(USER_KEEP_PATH, { instances: userKeepList.instances, ver: extVerOf(), at: Date.now(), names: list }, 'userKeep remove batch');
   try { mergeRuntimeTerms(); } catch (e) { log('warn', 'rebuild keep names fail', String(e)); }
   log('info', 'names unkept', { count: n, left: list.length });
   return n;
@@ -2728,11 +2886,12 @@ function finalizeUnkeepBatch(n) {
  *  用户清的是自己右键加的那份。返回清掉的条数。 */
 function clearUserKeep() {
   const list = userKeepList();
-  const n = list.length;
+  const n = list.length + Object.keys(userKeepList.instances || {}).length;
+  userKeepList.instances = undefined;
   let keepClearedSaved = true;
   if (n > 0) {
     list.length = 0;
-    keepClearedSaved = saveJson(USER_KEEP_PATH, { ver: extVerOf(), at: Date.now(), names: [] }, 'userKeep clear');
+    keepClearedSaved = saveJson(USER_KEEP_PATH, { instances: userKeepList.instances, ver: extVerOf(), at: Date.now(), names: [] }, 'userKeep clear');
   }
   try { mergeRuntimeTerms(); } catch (e) { log('warn', 'rebuild keep names fail', String(e)); }
   // 只重建、不 clear()：keepEnSetRef 里混着出厂词库 gameKeep，
@@ -2791,11 +2950,12 @@ function retranslateName(text, opts) {
  *  只有第一条能跑，其余重试 30 秒写 retranslate busy give up **静默放弃**，用户看到
  *  部分条目一直是英文且零提示。
  *  重翻仍必须排队：批量批次正在跑时 translate() 会立刻早退（2026-10-29 真机实录）。 */
-function scheduleRetranslate(keys) {
+function scheduleRetranslate(keys, guard) {
   const wanted = Array.from(new Set((keys || []).filter((k) => typeof k === 'string' && k)));
   if (!wanted.length) return 0;
   const fire = (tries) => {
     try {
+      if (guard && !guard()) return;
       if (running) {
         if (tries <= 0) { log('warn', 'retranslate busy give up', { n: wanted.length, name: wanted[0].slice(0, 40) }); return; }
         setTimeout(() => fire(tries - 1), 1500);
@@ -2815,7 +2975,7 @@ function scheduleRetranslate(keys) {
       // dialogOnce：这条是**内部重排**（启动时名字没贴上 / 取消保留后的补偿重翻），
       // manual:true 只借用它的「强制重翻」语义，不代表用户此刻点了按钮。
       // 不带 dialogOnce 就会被 gateModel 当成手动动作 → 每次启动弹一整窗（2026-12-09 真机第三次撞到）。
-      Promise.resolve(translate(items, { manual: true, dialogOnce: true })).catch((e) => log('warn', 'retranslate fail', String(e)));
+      Promise.resolve(translate(items, { manual: true, dialogOnce: true, guard })).catch((e) => log('warn', 'retranslate fail', String(e)));
     } catch (e) { log('warn', 'retranslate retry fail', String(e)); }
   };
   fire(20);   // 最多等 30 秒（20 × 1.5s），批量批次跑完就接上
@@ -2823,7 +2983,14 @@ function scheduleRetranslate(keys) {
 }
 
 /** 批量重翻（303「取消保留英文」多选）：逐条只改内存，末尾一次落盘 + 一次排队 + 一轮 translate。 */
-function retranslateNames(texts) {
+function retranslateNames(texts, guard) {
+  // 带有效性回调的是 DOM 自动补缺。不得反查中文再清空一批可用于还原的译文。
+  if (guard) {
+    if (!guard()) return { queued: 0 };
+    const missing = (texts || []).map(normKey).filter(t => t && !CJK.test(t) && !restoredText(t) && !nameTranslationOf(t));
+    if (!missing.length) return { queued: 0 };
+    return { queued: scheduleRetranslate(missing, guard) };
+  }
   const keys = [];
   for (const t of (texts || [])) {
     const r = retranslateName(t, { batch: true });
@@ -2833,7 +3000,7 @@ function retranslateNames(texts) {
   saveJson(CACHE_PATH, cache, 'unkeep retranslate cache drop batch');
   saveJson(DOM_CACHE_PATH, domCache, 'unkeep retranslate domCache drop batch');
   saveJson(FAIL_PATH, failCache, 'unkeep retranslate failCache drop batch');
-  return { queued: scheduleRetranslate(keys) };
+  return { queued: scheduleRetranslate(keys, guard) };
 }
 
 // ---------- F-023-36「名字闸门死路」的补翻入口（2026-12-09）----------
@@ -2848,22 +3015,31 @@ const NAME_RETRY_MAX = 30;
 const nameRetryAsked = new Set();
 let nameRetryBuf = [];
 let nameRetryTimer = null;
-function requestNameRetranslate(text) {
+function requestNameRetranslate(text, guard, signal) {
   try {
     const t = String(text == null ? '' : text).trim();
-    if (!t || t.length < 4 || t.length > 120) return false;
+    if (!t || t.length < 4 || t.length > 120 || /[\u3400-\u4dbf\u4e00-\u9fff]/.test(t)) return false;
     if (nameRetryAsked.has(t)) return false;
     if (nameRetryAsked.size >= NAME_RETRY_MAX) return false;
     nameRetryAsked.add(t);
-    nameRetryBuf.push(t);
+    nameRetryBuf.push({ t, guard, signal });
     log('info', 'name nopaste requeue', { name: t.slice(0, 60), n: nameRetryAsked.size });
     if (!nameRetryTimer) {
       nameRetryTimer = setTimeout(() => {
-        const buf = nameRetryBuf;
+        const batch = nameRetryBuf.filter(item => {
+          if (!item.guard || item.guard()) return true;
+          nameRetryAsked.delete(item.t);
+          return false;
+        });
+        const buf = batch.map(item => item.t);
         nameRetryBuf = [];
         nameRetryTimer = null;
         if (!buf.length) return;
-        try { retranslateNames(buf); } catch (e) { log('warn', 'name requeue fail', String(e)); }
+        try {
+          const valid = () => batch.every(item => !item.guard || item.guard());
+          valid.signal = batch[0].signal;
+          retranslateNames(buf, valid);
+        } catch (e) { log('warn', 'name requeue fail', String(e)); }
       }, 1000);
       if (nameRetryTimer && typeof nameRetryTimer.unref === 'function') nameRetryTimer.unref();
     }
@@ -3125,15 +3301,17 @@ function saveJson(file, data, what) {
     log('error', 'save threw', { what, err: String(e).slice(0, 120) });
     return false;
   }
+  // 单文件计数。通知副本、缓存等成功写入不代表设置已经恢复。
+  const failures = saveJson.failures || (saveJson.failures = new Map());
+  const target = String(file);
+  const previous = failures.get(target);
   if (ok) {
     if (typeof persistFailStreak === 'number') {
-      // G1 修补（P1-2）：写盘恢复成功 → 主动撤掉「译文没能存到磁盘」那张卡。
-      // 计数器必须先归零再撤卡：clearAnomaly → forgetSelfNotice → selfFileSave 会
-      // 再进一次 saveJson，若此时计数还没清，成功分支会再次撤卡 → 无限递归。
-      const wasNotified = persistFailStreak > 0 && persistFailNotifiedAt > 0;
-      persistFailStreak = 0;
-      persistFailNotifiedAt = 0;
-      if (wasNotified) {
+      if (!previous) return true;
+      failures.delete(target);
+      const stillNotified = Array.from(failures.values()).some(x => x.at);
+      if (previous.at && !stillNotified) {
+        if (typeof pendingNotice !== 'undefined' && pendingNotice && pendingNotice.id === 'modname-zh-persist') pendingNotice = null;
         // 曾经报过「存不进去」，现在写成功了 → 立刻撤掉那张卡，别让用户修好了还看着红卡
         try { if (typeof clearAnomaly === 'function') clearAnomaly(['modname-zh-persist']); } catch (e) { /* 撤不掉不影响写盘 */ }
       }
@@ -3146,11 +3324,14 @@ function saveJson(file, data, what) {
     if (!ok) log('warn', 'not persisted', { what, file: String(file).replace(/^.*[\\/]/, '') });
     return false;
   }
-  persistFailStreak++;
+  const failed = previous || { count: 0, at: 0 };
+  failures.set(target, failed);
+  persistFailStreak = ++failed.count;
+  persistFailNotifiedAt = failed.at;
   // 连续失败：日志从 warn 升 error，带上 streak，让「没落盘」在日志里刺眼地显眼
   log('error', 'not persisted', { what, file: String(file).replace(/^.*[\\/]/, ''), streak: persistFailStreak });
   if (persistFailStreak >= 3 && Date.now() - persistFailNotifiedAt > 5 * 60 * 1000) {
-    persistFailNotifiedAt = Date.now();
+    failed.at = persistFailNotifiedAt = Date.now();
     // 文案不用 \n：宿主铃铛行内渲染，换行会被压成空格
     // what 是内部代号 → 翻成人话（P2-3），认不出的兜底「翻译数据」
     // 0.24 终审（修7）：这是持续性问题（磁盘满 / 目录只读），修好前一直存在。
@@ -3184,28 +3365,96 @@ function saveJson(file, data, what) {
 //   ② 设置页 init 从盘重建 state.cfg。新增调用点后请同步改这行，别再写死数量。
 const CFG_WRITE_DELAY = 400;
 let cfgWriteTimer = null;
+let cfgUnsaved = false;
+let nameProvider = new AbortController();
+const CFG_SAVE_ERROR = '设置未能保存，已暂停新请求。请检查磁盘空间或目录权限后重试。';
+const NAME_PROVIDER_CHANGED = '翻译接口已变更，本轮翻译已取消。请重试。';
+
+function commitSettings(why) {
+  const ok = saveJson(CONFIG_PATH, cfg, why);
+  cfgUnsaved = !ok;
+  return ok;
+}
+
+function settingsReady() {
+  if (cfgWriteTimer || cfgUnsaved) return flushCfgWrite() === true;
+  return true;
+}
+
+function syncRuntimeProvider(previous) {
+  const changed = previous !== JSON.stringify(cfg.provider || {});
+  if (changed) {
+    nameProvider.abort();
+    nameProvider = new AbortController();
+    preflightCache = { at: 0, res: null };
+    lastPreflight = null;
+    probePromise = null;
+    if (pendingNotice && ['modname-zh-gate', 'modname-zh-no-provider'].includes(pendingNotice.id)) {
+      pendingNotice = null;
+      gatePendingCode = '';
+      noticeRetry = 0;
+    }
+  }
+  if (typeof domSyncConfigRef === 'function') domSyncConfigRef(changed);
+}
+
+function nameRequestConfig(guard) {
+  const source = nameProvider.signal;
+  const trigger = guard && guard.signal;
+  const runtimeSignal = trigger && typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([source, trigger])
+    : (trigger || source);
+  return { ...cfg, runtimeSignal };
+}
 
 function scheduleCfgWrite() {
   if (cfgWriteTimer) clearTimeout(cfgWriteTimer);
   cfgWriteTimer = setTimeout(() => {
     cfgWriteTimer = null;
-    saveJson(CONFIG_PATH, cfg, 'settings save');
+    commitSettings('settings save');
   }, CFG_WRITE_DELAY);
 }
 
 /** 有没落盘的配置就立刻写掉。返回是否真的写了。 */
 function flushCfgWrite() {
-  if (!cfgWriteTimer) return false;
+  if (!cfgWriteTimer && !cfgUnsaved) return false;
   clearTimeout(cfgWriteTimer);
   cfgWriteTimer = null;
-  return saveJson(CONFIG_PATH, cfg, 'settings save flush');
+  return commitSettings('settings save flush');
 }
 
 // Vortex 禁止扩展在 init 阶段使用 context.api（报 "extension uses api in init function"）。
 // 语言包重建正好发生在 init 里，所以「界面语言包已更新，重启后生效」这条通知
 // 以前 100% 发不出去（日志里 6 次启动全是 locale pack built → notify fail）。
 // 现在遇到这个错就先存着，等 api 可用（首个 tick / 设置页打开）再发。
+// 固定名单读取失败会阻止翻译，必须独立于可覆盖的普通通知。
+let fixedReadRetry = null;
+function clearFixedReadRetry() {
+  if (fixedReadRetry?.timer) clearTimeout(fixedReadRetry.timer);
+  fixedReadRetry = null;
+}
+function retryFixedRead() {
+  const job = fixedReadRetry;
+  if (!job) return;
+  if (notify(job.payload)) {
+    clearFixedReadRetry();
+  } else {
+    if (++job.attempts >= 6) {
+      clearFixedReadRetry();
+      fixedReadWarning = false;
+      log('warn', 'fixed read notice retries exhausted');
+    } else if (!job.timer) scheduleFixedRead(job);
+  }
+}
+function scheduleFixedRead(job) {
+  job.timer = setTimeout(() => {
+    if (job !== fixedReadRetry) return;
+    job.timer = null;
+    retryFixedRead();
+  }, 1500);
+}
 let pendingNotice = null;
+let pendingGateIdentity = '';
 let noticeFlushTimer = null;
 let noticeRetry = 0;
 /** 补发排队中的通知（1.5 秒一次，最多 6 次）。
@@ -3376,6 +3625,17 @@ function notify(payload) {
   try { contextRef.api.sendNotification(payload); }
   catch (e) {
     const msg = String(e);
+    if (payload.id === 'modname-zh-fixed-read') {
+      if (fixedReadRetry?.payload === payload) return false;
+      clearFixedReadRetry();
+      fixedReadRetry = { payload, attempts: 0 };
+      scheduleFixedRead(fixedReadRetry);
+      log('warn', 'fixed read notice queued');
+      return false;
+    }
+    if (payload.id === 'modname-zh-gate' && typeof cfgFingerprint === 'function') {
+      pendingGateIdentity = cfgFingerprint();
+    }
     if (/uses api in init/i.test(msg)) { pendingNotice = payload; log('info', 'notify deferred (init phase)'); return false; }
     pendingNotice = payload;
     log('warn', 'notify fail (queued)', msg);
@@ -3386,15 +3646,27 @@ function notify(payload) {
 }
 /** 补发排队中的通知。返回 true = 这一条真发出去了（调用方可以据此落「已提示」标记）。 */
 function flushPendingNotice() {
+  if (typeof retryFixedRead === 'function') retryFixedRead();
   if (!pendingNotice) return false;
   const p = pendingNotice;
   pendingNotice = null;
+  if (p.id === 'modname-zh-gate' && typeof pendingGateIdentity !== 'undefined'
+    && pendingGateIdentity && pendingGateIdentity !== cfgFingerprint()) {
+    gatePendingCode = '';
+    noticeRetry = 0;
+    log('info', 'discarded stale provider notice');
+    return false;
+  }
   try {
     contextRef.api.sendNotification(p);
     // 补发也是「刚发出去」：副本的存活时间要从这一刻重算（原来那条的 until 可能已经过了）
     rememberSelfNotice(p);
     noticeRetry = 0;
     log('info', 'deferred notify sent');
+    if (p.id === 'modname-zh-fixed-legacy' && pendingLegacyKeys.length) {
+      saveLegacyMarker(pendingLegacyKeys);
+      pendingLegacyKeys = [];
+    }
     // 0.24 终审（修4）：闸门卡排队等补发的，就是在这里才算「真发出去了」——
     // 此刻才落「已交代」。提前落盘的话，6 次重发全败 = 通知被丢 + 记录已写 = 永久静默。
     // 0.24 反审（修1）：补发的必须真是**闸门卡**才算「已交代」。pendingNotice 是单槽，
@@ -3601,7 +3873,11 @@ function isLocalAddr(host) {
 }
 
 /** 一次轻量探活。@param force 跳过缓存（用户主动点按钮时用，要看到当下的真结果） */
-async function modelPreflight(force) {
+async function modelPreflight(force, signal) {
+  if (signal && signal.aborted) return { ok: false, code: 'superseded' };
+  if (typeof settingsReady === 'function' && !settingsReady()) return { ok: false, blocking: true, code: 'unsaved' };
+  const generation = preflightCache;
+  const identity = JSON.stringify(cfg.provider || {});
   const p = (cfg && cfg.provider) || {};
   const base = String(p.baseUrl || '').trim().replace(/\/+$/, '');
   if (!base) return { ok: false, code: 'noprovider', blocking: true };
@@ -3619,17 +3895,18 @@ async function modelPreflight(force) {
     return { ok: false, code: 'offline', blocking: true, base };
   }
   const now = Date.now();
-  if (!force && preflightCache.res) {
+  if (!force && preflightCache.res && preflightCache.provider === identity) {
     const ttl = preflightCache.res.ok ? 60000 : 10000;
     if (now - preflightCache.at < ttl) return preflightCache.res;
   }
   let res;
-  try { res = await probeOnce(base, model, p.apiKey || ''); }
+  try { res = await probeOnce(base, model, p.apiKey || '', signal); }
   catch (e) { res = { ok: false, code: 'neterr', blocking: true, base, model, detail: String(e).slice(0, 120) }; }
   // 连不上之后再做一次归因：是「整机没网」还是「目标地址有问题」。
   // 只看错误码会误判 —— 断网时 probeOnce 抛的就是 ENOTFOUND，和「域名填错」长得一模一样，
   // 用户于是去查拼写（2026-12-09 真机：无网时弹的正是「地址解析不了」）。
   // 判据：目标失败 + 本机也解析不了中立域名 → 整机没网。
+  if (signal && signal.aborted) return { ok: false, code: 'superseded' };
   if (!res.ok && !isLocalAddr(preHost(base))) {
     const c = String(res.code || '');
     if (c === 'dns' || c === 'timeout' || c === 'neterr' || c === 'refused') {
@@ -3639,7 +3916,12 @@ async function modelPreflight(force) {
       }
     }
   }
-  preflightCache = { at: now, res };
+  if (generation !== preflightCache || JSON.stringify(cfg.provider || {}) !== identity) {
+    return { ok: false, blocking: true, code: 'superseded' };
+  }
+  generation.at = now;
+  generation.res = res;
+  generation.provider = identity;
   return res;
 }
 
@@ -3672,14 +3954,15 @@ function resetNetRetryRound() { retryUsed = 0; probePromise = null; }
  *  返回里带 code —— 上层要用它决定「这条要不要再发一条铃铛」：
  *  没网/域名/连接被拒这类**配置与网络层**的失败，设置页的中间窗已经讲过，
  *  再补一条铃铛就是同一件事说两遍（而且两边的措辞还不一样，用户更懵）。 */
-async function probeModelAlive() {
-  const pre = await modelPreflight(true);
+async function probeModelAlive(signal) {
+  const pre = await modelPreflight(true, signal);
+  if (signal && signal.aborted) return { ok: false, code: 'superseded' };
   if (!pre || !pre.ok) {
     const d = describePreflight(pre);
     return { ok: false, code: String((pre && pre.code) || ''), why: (d && (d.short || d.title)) || '接口不通' };
   }
   try {
-    const one = await core.llmTranslate(cfg, ['ok'], 'mod', undefined, { timeoutMs: 30000 });
+    const one = await core.llmTranslate(signal ? { ...cfg, runtimeSignal: signal } : cfg, ['ok'], 'mod', undefined, { timeoutMs: 30000 });
     const txt = one && one[0] != null ? String(one[0]).trim() : '';
     if (!txt) return { ok: false, code: 'empty', why: '模型返回了空内容' };
     return { ok: true, code: 'ok' };
@@ -3729,6 +4012,8 @@ function pushNetNotice(type, title, message) {
 
 /** 注入给 core 的守卫：core 只问「往哪走」，探活/文案/次数全在这里。 */
 async function batchNetGuard(info) {
+  const signal = info && info.signal;
+  if (signal && signal.aborted) return 'stop';
   const n = Math.max(1, Number(info && info.count) || 1);
   const err = info && info.err;
   const phrase = netFailPhrase(err, n);
@@ -3744,11 +4029,13 @@ async function batchNetGuard(info) {
   // 行为与旧版一致（探一次、后面复用同一结论）。
   const ttl = (typeof PROBE_TTL_MS === 'number') ? PROBE_TTL_MS : 60000;
   const at = (typeof probeAt === 'number') ? probeAt : Date.now();
-  if (!probePromise || Date.now() - at > ttl) {
-    probePromise = probeModelAlive();
+  if (!probePromise || Date.now() - at > ttl || batchNetGuard.signal !== signal) {
+    batchNetGuard.signal = signal;
+    probePromise = probeModelAlive(signal);
     probeAt = Date.now();
   }
   const alive = await probePromise;
+  if ((signal && signal.aborted) || alive.code === 'superseded' || alive.code === 'unsaved') return 'stop';
   if (!alive.ok) {
     // 配置/网络层的失败**不在这里再发一条** —— 设置页三个按钮已经用中间窗讲过，
     // 自动路径另有 watchModelDown 看门狗。两条通道各说一遍同一件事，措辞还不同，
@@ -3793,12 +4080,12 @@ function sanitizeAuthEvidence(raw) {
   return t.slice(0, 120);
 }
 
-async function probeOnce(base, model, key) {
+async function probeOnce(base, model, key, signal) {
   let r;
   try {
     // 8 秒是给「地址通但服务卡住」留的余量：正常 /models 是毫秒级（本机实测 7ms），
     // 云端再慢也不该超过这个数；真超了就是地址指错或服务假死，值得报出来。
-    r = await core.httpRequest(base + '/models', 'GET', key ? { Authorization: 'Bearer ' + key } : {}, null, 8000);
+    r = await core.httpRequest(base + '/models', 'GET', key ? { Authorization: 'Bearer ' + key } : {}, null, 8000, signal);
   } catch (e) {
     const code = String((e && e.code) || '');
     const msg = String((e && e.message) || e);
@@ -4302,8 +4589,9 @@ function isFlowProblem(code) {
  *  预检自己出错一律放行：宁可让真正的翻译流程去报错，也不能卡在探活上。 */
 async function gateModel(manual, action, opts) {
   let res;
-  try { res = await modelPreflight(!!manual); }
+  try { res = await modelPreflight(!!manual, opts && opts.guard && opts.guard.signal); }
   catch (e) { log('warn', 'preflight crash', String(e)); return true; }
+  if (res.code === 'superseded' || res.code === 'unsaved') return false;
   lastPreflight = res;
   log('info', 'model preflight', { code: res.code, ok: res.ok, manual: !!manual });
   if (res.ok) {
@@ -4512,7 +4800,8 @@ function collectTargets(state, gameIdFilter) {
       if (mod.type === 'collection' && !(cfg && cfg.includeCollections)) continue;
       // 固定名单（0.18）：右键「固定当前名字」的条目，自动翻也不碰。typeof 守卫：
       // metadata-clash-test 执行抽取本函数，注入表没有 isFixedMod → 退回不拦。
-      if (typeof isFixedMod === 'function' && isFixedMod(modId)) continue;
+      if (typeof isFixedMod === 'function' && isFixedMod(modId, gameId)) continue;
+      if (typeof restoredRow === 'function' && restoredRow(gameId, modId)) continue;
       // 写进去的**整串键**（`Clean Water 13392 1 2026-10-03T17-14Z GpMW8t9md`）。
       // 原样送翻，模型会把 fileId / 更新日期 / 随机 id 一起翻进中文，脏串再以 cache
       // 键的形式留下来盖掉干净键（2026-10-26 真机 12 条：`清洁水源模组 13392 1 …`）。
@@ -4568,6 +4857,9 @@ function collectTargets(state, gameIdFilter) {
       // 残留边界（如实记）：若历史脏值**已经贴在界面上**，G3 实跑 10/19 会判 done；
       // 但 0.20 首启 _ver 精确比对会整份清缓存重建，该形态在真机上不存在。
       const cv = nameCacheOf(raw);
+      // 普通任务对不明来源的中文自定义名只读，点名重翻另走 translateSelected。
+      const current = String(mod.attributes?.customFileName || '').trim();
+
       let done = false;
       if (cv == null) {
         try {
@@ -4579,7 +4871,8 @@ function collectTargets(state, gameIdFilter) {
           }
         } catch (e) { /* 沙箱没注 cache / modNameOk → 按未处理走，行为同旧 */ }
       }
-      out.push({ gameId, modId, raw, cached: cv, done, suspect: allSuspect });
+      if (current && CJK.test(current) && current !== cv && !done) continue;
+      out.push({ gameId, modId, raw, cached: cv, done, expectedName: current, suspect: allSuspect });
     }
   }
   return out;
@@ -4614,11 +4907,17 @@ function downloadShownNameOf(f) {
  *  一旦 fileInfo.name 是中文、modName 是英文，fuzzRatio 必然 < 50，
  *  于是每个 mod 的显示名都变成「英文 - 中文」，比不翻更糟，且要手工清。
  *  界面显示由 DOM 层负责，不归状态库管。 */
-function setDownloadShownName(dlId, zh) {
+function setDownloadShownName(dlId, zh, translating = false) {
+  let undo;
   try {
+    if (translating) {
+      undo = rememberDownload(dlId, zh);
+      if (!undo) return false;
+    }
     contextRef.api.store.dispatch(va.actions.setDownloadModInfo(dlId, 'name', zh));
     return true;
   } catch (e) {
+    if (typeof undo === 'function') undo();
     log('error', 'setDownloadModInfo fail', String(e));
     return false;
   }
@@ -4753,6 +5052,25 @@ function downloadTargetOf(f, modsRoot, force) {
   return { dlId: undefined, raw, cached: cached === null ? undefined : cached, f };
 }
 
+// 每批最多读取一次留底。只有身份和上次写入值都相符，才允许自动纠正旧下载译名。
+function downloadEditGuard() {
+  let rows;
+  return (id, f) => {
+    const name = downloadShownNameOf(f);
+    if (!name || !CJK.test(name)) return false;
+    if (rows === undefined) rows = downloadHistory().rows;
+    const record = rows?.[restoreKey(null, id)];
+    return !record || record.restoreOnly || record.identity !== downloadIdentity(f) || record.translated !== name;
+  };
+}
+function changedWhileTranslating(item) {
+  if (item.expectedName === undefined) return false;
+  const state = safeGetState(contextRef)?.persistent;
+  const current = item.dlId != null
+    ? downloadShownNameOf(state?.downloads?.files?.[item.dlId])
+    : String(state?.mods?.[item.gameId]?.[item.modId]?.attributes?.customFileName || '').trim();
+  return current !== item.expectedName && CJK.test(current || '');
+}
 function collectDownloadTargets(state) {
   const files = (state.persistent && state.persistent.downloads && state.persistent.downloads.files) || {};
   const modsRoot = (state.persistent && state.persistent.mods) || {};
@@ -4761,8 +5079,11 @@ function collectDownloadTargets(state) {
   // 那条分支不返回 target，所以没人写盘 —— 补进去的译文以前只活在内存里，
   // 关掉 Vortex 就没了，下次启动重算。这里统一落一次盘。
   const cacheBefore = cacheEntryCount(cache);
+  const edited = typeof downloadEditGuard === 'function' && downloadEditGuard();
   for (const dlId of Object.keys(files)) {
     const f = files[dlId];
+    if (typeof restoredRow === 'function' && restoredRow(null, dlId)) continue;
+    if (edited && edited(dlId, f)) continue;
     const raw0 = downloadShownNameOf(f);
     if (typeof registerKeptBrands === 'function') registerKeptBrands(raw0);
     const t = downloadTargetOf(f, modsRoot);
@@ -4774,7 +5095,7 @@ function collectDownloadTargets(state) {
     // given-up 只挡「烧模型」，不挡「套缓存」—— 旧账连坐缓存正是续 7 那条
     // 「缓存明明有译文却被跳过」的死路（用户截图实锤）
     if (isGivenUp(typeof cacheKeyOf === 'function' ? cacheKeyOf(raw) : raw) && good === undefined) continue;
-    out.push({ dlId, raw, cached: t.cached, f });
+    out.push({ dlId, raw, cached: t.cached, f, expectedName: raw0 });
   }
   const added = cacheEntryCount(cache) - cacheBefore;
   if (added > 0) {
@@ -4975,6 +5296,11 @@ function whyRejected(raw, zh) {
 
 function applyTranslation(item, zh, opts) {
   if (item.dlId) return applyDownloadTranslation(item, zh);
+  if (item.expectedName !== undefined && changedWhileTranslating(item)) { lastApplyFail = 'edited'; return false; }
+  if (typeof restoredRow === 'function' && restoredRow(item.gameId, item.modId)) {
+    lastApplyFail = 'restored';
+    return false;
+  }
   // 0.18 cacheOnly：同模组多候选名都进批次时，更高优先级（更靠前 base）的译文
   // 已经落了显示名，后续候选只入缓存不再碰状态层 —— 首中即胜（调用方 doneMods 控制）。
   // 除 dispatch 外全流程照走（验收/同族统一/写缓存/销账），保证缓存里的候选键同样干净。
@@ -5042,7 +5368,7 @@ function applyTranslation(item, zh, opts) {
   //   被本批覆盖后无任何机制能纠正，自愈/同步全不碰固定条目，脏名永久冻结）；
   //   kept 整名在保英文名单 → 算成功、不写缓存（写了读侧也不认，既有定案）。
   if (!cacheOnly
-    && ((typeof isFixedMod === 'function' && item.modId && isFixedMod(item.modId))
+    && ((typeof isFixedMod === 'function' && item.modId && isFixedMod(item.modId, item.gameId))
       || (typeof isKnownBrand === 'function' && isKnownBrand(item.raw)))) {
     log('info', 'apply skipped by user intent', { modId: String(item.modId || ''), en: String(item.raw || '').slice(0, 50) });
     if (typeof isKnownBrand === 'function' && isKnownBrand(item.raw)) { applyTranslation.lastDisplayed = false; return true; }
@@ -5093,6 +5419,7 @@ function applyTranslation(item, zh, opts) {
   const ckOk = cacheKeyOf(item.raw);
   if (ckOk) {
     cache[ckOk] = clean;
+    if (!cacheOnly && item.expectedName !== undefined) item.expectedName = clean;
     clearNameFail(ckOk);       // 成功了就销账，别让 7 天前的败绩继续挡着
     // F-022-71（0.22）：模组行是唯一真源，写完必须**单向**铺回下载命名空间。
     //   病根：同一条英文串被两条链各翻一次 —— 下载链写 `dlname:`、模组链写裸键，
@@ -5124,6 +5451,11 @@ function appliedDisplayed(item) {
 
 /** 下载条目（尚未安装的模组）也翻名字：官方 action setDownloadModInfo */
 function applyDownloadTranslation(item, zh) {
+  if (item.expectedName !== undefined && changedWhileTranslating(item)) { lastApplyFail = 'edited'; return false; }
+  if (typeof restoredRow === 'function' && restoredRow(null, item.dlId)) {
+    lastApplyFail = 'restored';
+    return false;
+  }
   lastApplyFail = 'noreply';
   if (!zh) return false;
   // let：同族统一写回（与 applyTranslation 同一个坑）
@@ -5179,7 +5511,8 @@ function applyDownloadTranslation(item, zh) {
   // 必然 < 50，于是给每个 mod 写出 `customFileName = \`${modName} - ${fileName}\``
   // → 整个列表炸成「英文 - 中文」拼装名（PITFALLS P-NAME-03，已踩两次）。
   // 界面显示归 DOM 层从 cache.json 贴；状态库只回答「我翻过没有」。
-  if (!setDownloadShownName(item.dlId, clean)) { lastApplyFail = 'write'; return false; }
+  if (!setDownloadShownName(item.dlId, clean, true)) { lastApplyFail = 'write'; return false; }
+  if (item.expectedName !== undefined) item.expectedName = clean;
   const ckDl = cacheKeyOf(item.raw);
   if (ckDl) {
     cache['dlname:' + ckDl] = clean;   // 0.18：下载链路译文独立命名空间
@@ -5188,77 +5521,230 @@ function applyDownloadTranslation(item, zh) {
   return true;
 }
 
-function restoreAll(state) {
+// 还原名单独立于译文缓存、固定名单和版本重建。名单只登记已完成显示字段的记录。
+let restoredRows = null;
+let restoredTexts = new Set();
+let restoredTextsByGame = new Map();
+function restoreKey(gameId, modId) { return JSON.stringify([gameId, String(modId)]); }
+function useRestoredRows(rows) {
+  restoredRows = rows;
+  restoredTexts = new Set();
+  restoredTextsByGame = new Map();
+  for (const [key, names] of Object.entries(rows)) {
+    if (!Array.isArray(names)) continue;
+    let gameId;
+    try { [gameId] = JSON.parse(key); } catch (e) { continue; }
+    if (!restoredTextsByGame.has(gameId)) restoredTextsByGame.set(gameId, new Set());
+    const scoped = restoredTextsByGame.get(gameId);
+    for (const name of names) {
+      if (typeof name !== 'string' || !name) continue;
+      scoped.add(name);
+      restoredTexts.add(name);
+    }
+  }
+}
+function readRestoredRows() {
+  if (!restoredRows) {
+    const data = readJson(path.join(DATA_DIR, 'restored-names.json'), {});
+    useRestoredRows(data && data.rows && typeof data.rows === 'object' ? data.rows : {});
+  }
+  return restoredRows;
+}
+function saveRestoredRows(rows) {
+  if (!saveJson(path.join(DATA_DIR, 'restored-names.json'), { rows }, 'restore names')) return false;
+  useRestoredRows(rows);
+  return true;
+}
+function restoredRow(gameId, id) {
+  if (gameId != null && (userKeepList().length || userKeepList.instances)) {
+    const table = safeGetState(contextRef)?.persistent?.mods?.[gameId];
+    if (keptModsFor(table, gameId)?.ids.has(String(id))) return true;
+  }
+  return !!readRestoredRows()[restoreKey(gameId, id)];
+}
+function activeNameGame(state) {
+  const getId = va && va.selectors && va.selectors.activeGameId;
+  return state && typeof getId === 'function' ? getId(state) : undefined;
+}
+function restoredText(raw) {
+  if (keptDisplayText(raw)) return true;
+  readRestoredRows();
+  if (!restoredTexts.size) return false;
+  const gameId = activeNameGame(safeGetState(contextRef));
+  const key = cacheKeyOf(raw);
+  const contains = (names) => !!names && (names.has(raw) || names.has(key));
+  return gameId
+    ? contains(restoredTextsByGame.get(gameId)) || contains(restoredTextsByGame.get(null))
+    : contains(restoredTexts);
+}
+function resumeNames(items) {
+  const rows = { ...readRestoredRows() };
+  const before = Object.keys(rows).length;
+  if (!before) return true;
+  if (!items) return saveRestoredRows({});
+  for (const item of items) delete rows[item.dlId != null ? restoreKey(null, item.dlId) : restoreKey(item.gameId, item.modId)];
+  return Object.keys(rows).length === before || saveRestoredRows(rows);
+}
+
+// 下载名按记录留底，独立于会重建的译文缓存。只把写入前实际读到的英文当作原名。
+function downloadIdentity(f) {
+  const ids = f.modInfo?.nexus?.ids || {};
+  return JSON.stringify([f.fileMD5 || f.localPath || '', ids.fileId || ids.revisionId || '']);
+}
+function downloadHistory() {
+  const file = path.join(DATA_DIR, 'download-names.json');
+  const rows = readJson(file, fs.existsSync(file) ? null : {});
+  return { file, rows: rows && typeof rows === 'object' && !Array.isArray(rows) ? rows : null };
+}
+function rememberDownload(dlId, translated) {
+  const f = safeGetState(contextRef)?.persistent?.downloads?.files?.[dlId];
+  if (!f || restoredRow(null, dlId)) return false;
+  const { file, rows } = downloadHistory();
+  if (!rows) return false;
+  const id = restoreKey(null, dlId);
+  const identity = downloadIdentity(f);
+  const current = downloadShownNameOf(f);
+  if (!current) return false;
+  const old = rows[id];
+  const trusted = old?.identity === identity && old.translated === current;
+  // 历史中文没有凭据时只保留覆盖前的文字，不能把文件标题冒充原名。
+  const legacy = f.modInfo?.zhSourceName;
+  const known = legacy && !CJK.test(legacy) && downloadFormat(cache['dlname:' + cacheKeyOf(legacy)]) === downloadFormat(current);
+  const original = trusted ? old.original : current && !CJK.test(current) ? current : known ? legacy : '';
+  const prior = trusted ? old.prior : current;
+  if (trusted && translated === current) return true;
+  rows[id] = { identity, original, prior, translated };
+  if (!saveJson(file, rows, 'download names')) return false;
+  return () => {
+    if (old) rows[id] = old; else delete rows[id];
+    saveJson(file, rows, 'rollback download names');
+  };
+}
+function downloadFormat(text) {
+  return String(text || '').replace(/（/g, '(').replace(/）/g, ')')
+    .replace(/ *- */g, '-').replace(/([\u3400-\u9fff]) +(?=\d)/g, '$1');
+}
+// 跨版会删除 dlname: 译文。只迁移已经能还原的行，不授权自动修改历史中文名。
+function preserveDownloadNames(state) {
+  const files = state?.persistent?.downloads?.files;
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return false;
+  const { file, rows } = downloadHistory();
+  if (!rows) return false;
+  let count = 0;
+  for (const { dlId, original, safe } of downloadReview(state, rows)) {
+    if (!safe) continue;
+    const f = files[dlId];
+    const key = restoreKey(null, dlId);
+    const identity = downloadIdentity(f);
+    const translated = f.modInfo.name.trim();
+    const old = rows[key];
+    if (old?.identity === identity && old.translated === translated && old.original === original) continue;
+    rows[key] = { identity, original, translated, prior: translated, restoreOnly: true };
+    count++;
+  }
+  if (!count) return true;
+  if (!saveJson(file, rows, 'download upgrade originals')) return false;
+  log('info', 'download upgrade originals saved', { count });
+  return true;
+}
+function downloadReview(state, history = downloadHistory().rows || {}) {
+  const files = state?.persistent?.downloads?.files || {};
+  const result = [];
+  for (const [dlId, f] of Object.entries(files)) {
+    const mi = f?.modInfo || {};
+    const displayed = String(mi.name || '').trim();
+    if (!CJK.test(displayed)) continue;
+    const saved = history[restoreKey(null, dlId)];
+    const backup = String(mi.zhSourceName || '').trim();
+    const title = String(mi.nexus?.fileInfo?.name || '').trim();
+    const english = s => typeof s === 'string' && s && !CJK.test(s) && cacheKeyOf(s);
+    const cached = name => cache['dlname:' + cacheKeyOf(name)];
+    // 每个来源独立取证。过期日志不能授权旧备份的宽松格式匹配，也不能挡住本条标题的严格命中。
+    let original = '';
+    if (saved && saved.identity === downloadIdentity(f) && saved.translated === displayed && english(saved.original)) {
+      original = saved.original;
+    } else if (!saved && english(backup) && downloadFormat(cached(backup)) === downloadFormat(displayed)) {
+      original = backup;
+    } else if (english(title) && cached(title) === displayed) {
+      original = title;
+    }
+    result.push({ dlId, original, safe: !!original });
+  }
+  return result;
+}
+
+// F-025-41：旧版 originalName 可能与 modName 一起串到其他版本。
+// 只在确有冲突时查独立文件字段，要求候选明确带本行版本。没有依据就保留现场。
+function restoreModOriginal(mod) {
+  const a = mod?.attributes || {};
+  const original = a.originalName;
+  if (!original || !a.version || !nameBaseConflict(original, a.version)) return original || '';
+  const independent = { attributes: { logicalFileName: a.logicalFileName, name: a.name, fileName: a.fileName } };
+  const valid = englishBaseNameOf(independent, '', null).filter(s =>
+    !CJK.test(s) && /\d+\.\d+/.test(s) && !nameBaseConflict(s, a.version));
+  return valid[0] || '';
+}
+
+function restoreAll(state, report = {}) {
+  report.failed = 0;
+  report.unknown = 0;
+  report.backupPending = 0;
   const modsRoot = (state.persistent && state.persistent.mods) || {};
-  let n = 0;
-  let dropped = 0;
+  const current = readRestoredRows();
+  const rows = { ...current };
+  const actions = [];
   for (const gameId of Object.keys(modsRoot)) {
     const mods = modsRoot[gameId] || {};
     for (const modId of Object.keys(mods)) {
       const a = (mods[modId] && mods[modId].attributes) || {};
-      if (a.originalName) {
-        dispatch('customFileName', gameId, modId, a.originalName);
-        dispatch('originalName', gameId, modId, undefined);
-        if (cfg.writeToNameField) dispatch('name', gameId, modId, a.originalName);
-        // 缓存里「原名 → 中文」必须一起清：否则重启 8 秒后 applyCachedSilently()
-        // 按缓存把中文又写回 customFileName，用户会以为「还原」按钮根本没生效。
-        // 走 dropTranslation 而不是裸 delete：写侧是规范键，删侧删原串键 = 一条都没删掉。
-        dropped += typeof dropTranslation === 'function'
-          ? dropTranslation(a.originalName)
-          : (cache[a.originalName] !== undefined ? (delete cache[a.originalName], 1) : 0);
-        n++;
-      }
+      if (!a.originalName || isFixedMod(modId, gameId)) continue;
+      const original = restoreModOriginal(modsRoot[gameId][modId]);
+      if (!original) { report.unknown++; continue; }
+      // 宿主状态快照通常不可变，回写接收器也可能就地更新，所以提前保存原值。
+      const previousName = a.name;
+      const previousFileName = a.customFileName;
+      actions.push({
+        key: restoreKey(gameId, modId), names: [original, cacheKeyOf(original)],
+        apply: () => {
+          if (!dispatch('customFileName', gameId, modId, original)) return false;
+          if (!cfg.writeToNameField || dispatch('name', gameId, modId, original)) return true;
+          dispatch('customFileName', gameId, modId, previousFileName);
+          return false;
+        },
+        rollback: () => {
+          dispatch('customFileName', gameId, modId, previousFileName);
+          if (cfg.writeToNameField) dispatch('name', gameId, modId, previousName);
+        },
+        finish: () => dispatch('originalName', gameId, modId, undefined),
+      });
     }
   }
-  // 下载条目（尚未安装的模组）：译文是 setDownloadModInfo 直接覆盖 modInfo.name
-  // 写进 Vortex 状态的，没有 originalName 可依，原名只存在于 cache 的键里。
-  // 不遍历这里，「还原为英文」对下载页的条目毫无作用；而 applyCachedSilently()
-  // 对下载路径没有 cur 比对（不像 mods 路径那样先看当前值），重启约 8 秒后会把
-  // 中文按缓存又写回该条目；用户改用手动清缓存则原名映射永久丢失。
-  const dlFiles = (((state.persistent || {}).downloads || {}).files) || {};
-  if (Object.keys(dlFiles).length > 0 && cacheEntryCount(cache) > 0) {
-    // 反查表：译文 → cache 键（原名）。同一译文可能对应多个原名，取第一个。
-    const rev = new Map();
-    for (const k of Object.keys(cache)) {
-      if (!k || k.charAt(0) === '_') continue;   // _ver/_st/_gl 是元信息，不是原名
-      if (/^[a-z]+:/.test(k)) continue;          // 0.18：下载命名空间键不是可还原的原名
-      const v = cache[k];
-      if (typeof v === 'string' && !rev.has(v)) rev.set(v, k);
-    }
-    for (const dlId of Object.keys(dlFiles)) {
-      const f = dlFiles[dlId];
-      // 取名字段与所有入口同源：统一走 downloadShownNameOf（modInfo.name 优先、
-      // nexus.fileInfo.name 仅兜底）。以前这里写「必须是 nexus.fileInfo.name」，
-      // 与实现相反 —— 三处注释口径打架正是 F-021-30 登记的漂移，别再按注释判字段。
-      const cur = downloadShownNameOf(f);
-      if (!cur) continue;
-      const orig = rev.get(cur);
-      if (orig !== undefined && !needsTranslate(cur)) {
-        // 当前显示名不是英文（是我们的译文）→ 写回原名、删缓存映射。
-        // needsTranslate 守卫：防「译文恰好是另一个英文名」时把没翻过的条目改坏。
-        // 写回值优先用记录自带的英文原名：全量重翻后缓存键统一成了规范键
-        // （`Clean Water`），直接拿键当原名会把 Nexus 的 fileId / 版本号一起丢掉。
-        const mi = (f && f.modInfo) || {};
-        // 英文原名只读 nexus.fileInfo.name（我们从没写过它，写它会触发 fuzzRatio 拼名）
-        const ownEn = String(mi.zhSourceName
-          || (((mi.nexus || {}).fileInfo || {}).name) || '').trim();
-        const back = ownEn && !CJK.test(ownEn) ? ownEn : orig;
-        if (!setDownloadShownName(dlId, back)) continue;  // 没写成功就不删缓存，下次还能再试
-        n++;
-        dropped += typeof dropTranslation === 'function'
-          ? dropTranslation(orig)
-          : (cache[orig] !== undefined ? (delete cache[orig], 1) : 0);
-      } else if (cache[cur] !== undefined) {
-        // 显示名仍是英文但缓存里有映射（翻过又被 Vortex 重置）→ 只清映射，
-        // 否则重启后 applyCachedSilently 又会把中文写回来。
-        dropped += typeof dropTranslation === 'function'
-          ? dropTranslation(cur)
-          : (cache[cur] !== undefined ? (delete cache[cur], 1) : 0);
-      }
-    }
+  for (const { dlId, original, safe } of downloadReview(state)) {
+    if (!safe) { report.unknown++; continue; }
+    const key = cacheKeyOf(original);
+    const previousName = state.persistent.downloads.files[dlId].modInfo.name;
+    actions.push({
+      key: restoreKey(null, dlId), names: [original, key],
+      apply: () => setDownloadShownName(dlId, original),
+      rollback: () => setDownloadShownName(dlId, previousName),
+    });
   }
-  if (dropped > 0) saveJson(CACHE_PATH, cache, 'restore all');
-  return n;
+  if (!actions.length) return 0;
+  if (!saveRestoredRows(current)) { report.failed += actions.length; return 0; }
+  const applied = [];
+  for (const action of actions) {
+    if (!action.apply()) { report.failed++; continue; }
+    rows[action.key] = action.names;
+    applied.push(action);
+  }
+  if (applied.length && !saveRestoredRows(rows)) {
+    for (const action of applied) action.rollback();
+    report.failed = actions.length;
+    return 0;
+  }
+  for (const action of applied) if (action.finish && !action.finish()) report.backupPending++;
+  log('info', 'restored names', { count: applied.length, failed: report.failed, unknown: report.unknown, backupPending: report.backupPending });
+  return applied.length;
 }
 
 /** 翻译入口统一的配置前置（v16 F-v16-01）：两处调用，只此一份实现。
@@ -5276,6 +5762,8 @@ function restoreAll(state) {
  *  地方补上。config-preflight-test.js 用静态断言钉住这个遮蔽事实。 */
 function refreshRuntimeConfig() {
   flushCfgWrite();
+  if (typeof cfgUnsaved !== 'undefined' && cfgUnsaved) return false;
+  const previous = JSON.stringify(cfg.provider || {});
   const raw = readJson(CONFIG_PATH, null);
   if (raw && typeof raw === 'object') {
     for (const k of Object.keys(cfg)) delete cfg[k];
@@ -5290,6 +5778,8 @@ function refreshRuntimeConfig() {
     log('warn', 'config read fail; keep runtime cfg', { file: 'config.json' });
   }
   mergeRuntimeTerms();
+  if (typeof syncRuntimeProvider === 'function') syncRuntimeProvider(previous);
+  return true;
 }
 
 async function translate(list, opts) {
@@ -5310,16 +5800,23 @@ async function translate(list, opts) {
   running = true;
   // 手动点了就立刻叫醒界面翻译层：DOM 层因模型挂机进入暂停时，
   // 只有 2 分钟一次的探活能恢复，手动按钮必须有最高优先级（0.16.5 补）。
-  if (manual) kickDomLayer('translate');
+  // 设置落盘成功后再唤醒实时队列。
   const nid = 'modname-zh-progress';
   try {
     // v16 F-v16-01：配置前置不再在这里抄第二份，与 translateAllFresh 共用
     // refreshRuntimeConfig()（原地改 cfg 引用 / 读盘失败保留内存 / 重建词表，见函数注释）。
-    refreshRuntimeConfig();
+    const ready = refreshRuntimeConfig();
+    if (ready === false) {
+      if (manual) notify({ id: 'modname-zh-save-blocked', type: 'error', title: '翻译已暂停', message: CFG_SAVE_ERROR });
+      return { applied: 0, failed: 0, error: CFG_SAVE_ERROR };
+    }
+    if (manual) kickDomLayer('translate');
     if (!cfg.enabled) {
       notify({ id: 'modname-zh-off', type: 'info', displayMS: 6000, title: '模组名翻译已关闭', message: '在设置里打开后再试' });
       return { applied: 0, failed: 0, error: '模组名汉化已在设置里被关掉了' };
     }
+    const requestCfg = typeof nameRequestConfig === 'function' ? nameRequestConfig(opts && opts.guard) : cfg;
+    const superseded = () => !!requestCfg.runtimeSignal?.aborted || !!(opts && opts.guard && !opts.guard());
 
     let applied = 0;
     let cacheOnlyOk = 0;   // 0.19 D4：只入缓存的成功条数（不算贴屏成功，但算本轮有进展）
@@ -5383,7 +5880,9 @@ async function translate(list, opts) {
     // 之前这里写死 false，手动点完模型没开会静默返回 —— 用户看到的就是「点了没反应」。
     // 动作名统一叫「翻译」：以前这里写「汉化」，右键点「翻译此模组」失败时，
     // 弹窗却说「这次汉化没有开始」，用户以为触发的是另一个功能（审计 P2-7）。
-    if (!(await gateModel(manual, '翻译', opts))) {
+    const readyModel = await gateModel(manual, '翻译', opts);
+    if (superseded()) return { applied, failed: 0, cancelled: true, error: NAME_PROVIDER_CHANGED };
+    if (!readyModel) {
       const d = describePreflight(lastPreflight);
       return { applied, failed: 0, error: '模型接口未就绪：' + ((d && d.short) || '未知原因') };
     }
@@ -5426,6 +5925,7 @@ async function translate(list, opts) {
     const failedIdx = new Set();
     const failWhy = new Map();
     const applyOne = (k, zh) => {
+      if (superseded()) return;
       if (k < 0 || k >= pending.length || appliedIdx.has(k)) return;
       appliedIdx.add(k);
       if (applyTranslation(pending[k], zh)) {
@@ -5447,6 +5947,7 @@ async function translate(list, opts) {
     // 不会被覆写）。纠正值可能是 null —— 那表示守卫判定原译文不可信，删掉旧缓存
     // 让下一轮重翻拿回正确译文，绝不把错译文留在 cache.json 里。
     const onCorrection = (idxs, vals) => {
+      if (superseded()) return;
       for (let k = 0; k < idxs.length; k++) {
         const i = idxs[k];
         if (i < 0 || i >= pending.length) continue;
@@ -5461,8 +5962,14 @@ async function translate(list, opts) {
     };
     let results;
     try {
-      results = await core.translateConcurrently(cfg, cache, texts, lanes, h.onProgress,
+      if (superseded()) return { applied, failed, cancelled: true, error: NAME_PROVIDER_CHANGED };
+      results = await core.translateConcurrently(requestCfg, cache, texts, lanes, h.onProgress,
         'mod', h.onItem, h.onGroup, splitKey, onGroupDone, onCorrection);
+      if (superseded()) {
+        log('info', 'name translation cancelled', { applied, cacheOnlyOk, total: texts.length });
+        if (applied || cacheOnlyOk) saveJson(CACHE_PATH, cache, 'translate partial before cancellation');
+        return { applied, failed, cancelled: true, error: NAME_PROVIDER_CHANGED };
+      }
     } finally {
       h.end();
     }
@@ -5528,6 +6035,11 @@ async function translate(list, opts) {
 }
 
 function translateAll(opts) {
+  if (opts && opts.manual && !opts.dialogOnce && !running && typeof settingsReady === 'function'
+    && !settingsReady()) {
+    notify({ id: 'modname-zh-save-blocked', type: 'error', title: '翻译已暂停', message: CFG_SAVE_ERROR });
+    return Promise.resolve({ applied: 0, failed: 0, error: CFG_SAVE_ERROR });
+  }
   const state = contextRef.api.getState();
   // 0.18 两条链路分开：autoHook 按触发的表只重收自己那一张；
   // 手动按钮/启动重建不带 scope → 仍全量（老行为不变）。
@@ -5605,7 +6117,7 @@ function currentUiLang() {
 }
 
 function localeOpts() {
-  return { userData: localePack.resolveUserData(va), selfDir: EXT_DIR, pack: readPack(), log, force: false };
+  return { userData: localePack.resolveUserData(va), selfDir: EXT_DIR, pack: readPack(), log, historyPath: LOG_PATH, force: false };
 }
 
 /** 启动时按需重建语言包；返回结果对象 */
@@ -5616,7 +6128,8 @@ function ensureLocalePack(isStartup) {
       log('error', 'locale pack: userData path unresolved');
       return { changed: false, reason: 'no-userdata' };
     }
-    const r = localePack.build(o);
+    const r = localePack.build(Object.assign({}, o, { manual: !isStartup }));
+    if (r.ok === false && r.reason !== 'disabled') log('warn', 'locale build blocked', { reason: r.reason });
     if (r.changed) {
       log('info', 'locale pack built', { entries: r.entries, reason: r.reason, removed: (r.removed || []).length });
       if (isStartup) {
@@ -6049,7 +6562,7 @@ async function translateAllFresh(want, dlIds, opts) {
     return { applied: 0, failed: 0, error: '正在翻译中，等这一轮跑完再点' };
   }
   running = true;
-  if (manual) kickDomLayer('fresh');
+  // 设置落盘成功后再唤醒实时队列。
   // 兜底补绑（2026-11-16）：启动段若因关窗竞态没绑上钩子，用户点一次手动翻译就恢复，
   // 不必重启。幂等 —— 已绑上时只是两次判断，零副作用。
   try { ensureAutoHook(); } catch (e) { /* 补绑失败不影响本次翻译 */ }
@@ -6058,11 +6571,20 @@ async function translateAllFresh(want, dlIds, opts) {
     // v16 F-v16-01：与 translate() 共用同一份配置前置，不再让「立即翻译」有而
     // 「全部重翻」没有。刷新之后再判 enabled，才能识别刚从盘重载回来的开关状态；
     // running 由 finally 复位，这里 return 不会把锁挂死。
-    refreshRuntimeConfig();
+    const ready = refreshRuntimeConfig();
+    if (ready === false) {
+      if (manual) notify({ id: 'modname-zh-save-blocked', type: 'error', title: '翻译已暂停', message: CFG_SAVE_ERROR });
+      return { applied: 0, failed: 0, error: CFG_SAVE_ERROR };
+    }
+    if (manual) kickDomLayer('fresh');
     if (!cfg || !cfg.enabled) {
       notify({ id: 'modname-zh-off', type: 'info', displayMS: 6000, title: '模组名翻译已关闭', message: '在设置里打开后再试' });
       return { applied: 0, failed: 0, error: '模组名汉化已在设置里被关掉了' };
     }
+    if (manual && !quiet && !keepExisting && !(opts && opts.dialogOnce) && typeof resumeNames === 'function' && !resumeNames()) {
+      return { applied: 0, failed: 0, error: '无法保存还原名单，未解除英文显示。请检查磁盘后重试。' };
+    }
+    const requestCfg = typeof nameRequestConfig === 'function' ? nameRequestConfig(opts && opts.guard) : cfg;
     // 枚举用一次状态快照（变量名刻意不叫 st：契约钉住「不用重新 getState 的显示名」）
     const state = contextRef.api.getState();
     const modsRoot = (state.persistent && state.persistent.mods) || {};
@@ -6112,7 +6634,8 @@ async function translateAllFresh(want, dlIds, opts) {
         const bases = englishBaseNameOf(mod, modId, dupSet);
         // 固定名单（0.18）：右键「固定当前名字」的条目整条跳过 —— 同步不碰、送翻不送，
         // 强制重翻也跳过（固定 = 什么都不许碰；要动它先取消固定）
-        if (isFixedMod(modId)) { fixedSkip++; continue; }
+        if (isFixedMod(modId, gameId)) { fixedSkip++; continue; }
+        if (typeof restoredRow === 'function' && restoredRow(gameId, modId)) continue;
         // 0.18 诊断：显示名是中文但 base 全部不在缓存 —— 这类条目既不 skip 也不送翻，
         // **静默消失**（真机实锤：UE4SS Console v1.8.9 / Better Jiggle v2.6.3 挂着旧错名，
         // 日志里 0 痕迹）。列出来才能看见它们、才能查 base 取到了什么。
@@ -6207,6 +6730,7 @@ async function translateAllFresh(want, dlIds, opts) {
           // 强制重翻：缓存刚被删光，这里恒为空。刻意不走 nameCacheOf 归一化反查——
           // 那会把旧译文捞回来，违背「全部重翻」的本意（0.16.3 审计 P1-3 例外）
           list.push({ gameId, modId, raw: r.base, cached: undefined, prio: bi,
+            expectedName: forceAll ? undefined : disp,
             // #41：被降权的候选只进缓存、不贴显示名（见 applyTranslation 的 cacheOnly 门控）
             suspect: !!(bases.suspect && bases.suspect.has(String(r.base))) });
         }
@@ -6217,7 +6741,9 @@ async function translateAllFresh(want, dlIds, opts) {
     const dlWanted = dlIds === undefined ? Object.keys(files) : (dlIds || []);
     const dlList = [];
     let dlApplied = 0;
+    const edited = typeof downloadEditGuard === 'function' && downloadEditGuard();
     for (const id of dlWanted) {
+      if (typeof restoredRow === 'function' && restoredRow(null, id)) continue;
       const f = files[id];
       if (!f) continue;
       // ★ forceAll 必须传进 downloadTargetOf（0.18 #19）：状态层已中文的下载行
@@ -6225,6 +6751,7 @@ async function translateAllFresh(want, dlIds, opts) {
       //   不传 force 时下方 forceAll 分支对这类行是死代码 → 重翻实测 dl:0。
       //   传了 force 才能放行进 forceAll 分支（删收养键+全部送翻）。
       //   自动链 / 只补缺（keepExisting）时 forceAll=false，行为与从前一致。
+      if (!forceAll && edited && edited(id, f)) { skipped++; continue; }
       const t = downloadTargetOf(f, modsRoot, forceAll);
       if (!t) continue;
       const b0 = t.raw;
@@ -6262,7 +6789,7 @@ async function translateAllFresh(want, dlIds, opts) {
         continue;
       }
       if (!manual && isGivenUp(cacheKeyOf(b0))) { givenUp++; continue; }
-      dlList.push({ dlId: id, raw: b0 });
+      dlList.push({ dlId: id, raw: b0, expectedName: downloadShownNameOf(f) });
     }
     if (cleared > 0) saveJson(CACHE_PATH, cache, 'retranslate cleared');
     log('info', 'fresh translate', { todo: list.length + dlList.length, dl: dlList.length + dlApplied, skipped, synced, fixedSkip, givenUp, cleared, dup: dupSkipped });
@@ -6277,7 +6804,11 @@ async function translateAllFresh(want, dlIds, opts) {
       }
       // 先探模型（0.16.5）：连不上就在这里收手，一条都不烧。
       // 以前是先烧完整批，再在结尾甩一句「多数原因是模型接口没开或地址不对」。
-      if (!(await gateModel(manual, '重翻', opts))) {
+      const readyModel = await gateModel(manual, '重翻', opts);
+      if (requestCfg.runtimeSignal?.aborted) {
+        return { applied: dlApplied, failed: 0, skipped, cancelled: true, error: NAME_PROVIDER_CHANGED };
+      }
+      if (!readyModel) {
         const d = describePreflight(lastPreflight);
         return {
           applied: dlApplied, failed: 0, skipped,
@@ -6294,13 +6825,17 @@ async function translateAllFresh(want, dlIds, opts) {
       const h = makeLiveHooks(quiet ? null : nid, batch.length, texts, lanes);
       let results;
       try {
-        results = await core.translateConcurrently(cfg, cache, texts, lanes, h.onProgress, 'mod', h.onItem, h.onGroup, splitKey);
+        results = await core.translateConcurrently(requestCfg, cache, texts, lanes, h.onProgress, 'mod', h.onItem, h.onGroup, splitKey);
       } finally {
         h.end();
       }
       let applied = dlApplied;
       let cacheOnlyOk = 0;
       let failed = 0;
+      if (requestCfg.runtimeSignal?.aborted) {
+        log('info', 'name translation cancelled', { applied, total: texts.length, from: 'fresh' });
+        return { applied, failed, skipped, cancelled: true, error: NAME_PROVIDER_CHANGED };
+      }
       const retry = [];
       const retryWhy = [];        // 与 retry 同下标的失败原因：重试救回来时要把它从统计里扣掉
       const why = {};
@@ -6353,9 +6888,14 @@ async function translateAllFresh(want, dlIds, opts) {
         const hr = makeLiveHooks(null, 1, rTexts, 1);
         let once;
         try {
-          once = await core.translateConcurrently(cfg, cache, rTexts, 1, hr.onProgress, 'mod', hr.onItem, hr.onGroup, rKey);
+          once = await core.translateConcurrently(requestCfg, cache, rTexts, 1, hr.onProgress, 'mod', hr.onItem, hr.onGroup, rKey);
         } finally {
           hr.end();
+        }
+        if (requestCfg.runtimeSignal?.aborted) {
+          log('info', 'name translation cancelled', { applied, total: texts.length, from: 'fresh retry' });
+          if (applied || cacheOnlyOk) saveJson(CACHE_PATH, cache, 'fresh partial before cancellation');
+          return { applied, failed, skipped, cancelled: true, error: NAME_PROVIDER_CHANGED };
         }
         // F-022-16：重试批也要对账格式拒收（核心的 _rejects 会随重试结果再挂一份）
         const rejOnce = consumeRejects(once, rTexts);
@@ -6459,9 +6999,10 @@ async function translateAllFresh(want, dlIds, opts) {
     // ★ 必须 await：`return translate(full)` 只求值出 promise 就立刻进 finally，
     //   running 在 gateModel 刚发出时就被清成 false，锁形同不存在 —— 300ms 内点两次
     //   会并发跑两轮完整管线（两轮 fresh translate / 两轮通知 / 同一 modId 被写两遍）。
-    if (!want) return await translate(full).then((r) => healStaleDownloadNames(state)
-      .then((h) => Object.assign({}, r, { dlHealed: h })));
-    return await translate(full);
+    const outcome = await translate(full);
+    if (want || outcome.cancelled || requestCfg.runtimeSignal?.aborted) return outcome;
+    const dlHealed = await healStaleDownloadNames(state);
+    return { ...outcome, dlHealed };
   } catch (e) {
     log('error', 'translateAllFresh crashed', String((e && e.stack) || e));
     notifyAnomaly({ id: 'modname-zh-crash', type: 'error', title: '重翻出错', message: stripKindTag(String(e)).slice(0, 50) });
@@ -6842,6 +7383,10 @@ function hitFromDownload(state, modsRoot, id) {
  *  失败不丢现有译文）。F-019-25：只清选中项，**不扫表、不碰未选中项**。
  *  以前只修「点名的 + 有缓存的」，坏但合格的译文永远出不去，出口只剩「清空全部」。 */
 async function translateSelected(instanceIds) {
+  if (typeof settingsReady === 'function' && !settingsReady()) {
+    notify({ id: 'modname-zh-save-blocked', type: 'error', title: '翻译已暂停', message: CFG_SAVE_ERROR });
+    return { applied: 0, failed: 0, error: CFG_SAVE_ERROR };
+  }
   // 批量批次在跑时不能直接丢弃：右键是用户亲手点的一次请求，等它跑完自动接上
   // （最多等 30 秒，与「取消保留英文」的重翻排队同一口径）。以前这里立刻 return
   // 「正在翻译中」，用户看到的就是「右键点了没反应」。
@@ -6853,9 +7398,15 @@ async function translateSelected(instanceIds) {
     notify({ id: 'modname-zh-busy', type: 'info', displayMS: 6000, title: '仍在翻译中', message: '这一轮太久，等它跑完再点一次' });
     return { applied: 0, failed: 0, error: '正在翻译中，等这一轮跑完再点' };
   }
+  if (typeof settingsReady === 'function' && !settingsReady()) {
+    return { applied: 0, failed: 0, error: CFG_SAVE_ERROR };
+  }
+  const requestCfg = typeof nameRequestConfig === 'function' ? nameRequestConfig() : cfg;
   const ids = normSelection(instanceIds);
   const state = contextRef.api.getState();
   const modsRoot = (state.persistent && state.persistent.mods) || {};
+  const activeGameId = typeof activeNameGame === 'function' ? activeNameGame(state) : undefined;
+  const games = activeGameId ? [activeGameId] : Object.keys(modsRoot);
   const dlFiles = ((state.persistent || {}).downloads || {}).files || {};
   const list = [];
   const dlIds = [];
@@ -6874,15 +7425,21 @@ async function translateSelected(instanceIds) {
   };
   for (const id of ids) {
     let hit = null;
-    for (const g of Object.keys(modsRoot)) {
+    let ambiguous = false;
+    for (const g of games) {
       const table = modsRoot[g] || {};
       for (const mid of Object.keys(table)) {
         const m = table[mid] || {};
         // table 一起带走：下面算 dupSet 要用「本游戏全表」，不重新去 modsRoot 里捞
-        if (mid === id || String(m.id) === id) { hit = { gameId: g, modId: mid, mod: m, table }; break; }
+        if (mid === id || String(m.id) === id) {
+          if (hit) { ambiguous = true; break; }
+          hit = { gameId: g, modId: mid, mod: m, table };
+          break;
+        }
       }
-      if (hit) break;
+      if (ambiguous || (hit && activeGameId)) break;
     }
+    if (ambiguous) { miss.push(id); continue; }
     // F2：点中下载行就修这条记录本身 —— 反查成功也照记（老代码把 dlIds 挂在 else 上，
     // 反查越成功，下载记录本人漏得越彻底）。只有反查失败才算「没找到模组」。
     if (dlFiles[id]) dlIds.push(id);
@@ -6892,7 +7449,7 @@ async function translateSelected(instanceIds) {
     if (!hit) continue;
     const found = hit;
     // 固定名单（0.18）：单条翻译也不碰，提示用户先取消固定
-    if (isFixedMod(found.modId)) {
+    if (isFixedMod(found.modId, found.gameId)) {
       notify({ id: 'modname-zh-fix', type: 'info', displayMS: 6000, title: '这条名字已固定', message: '先右键「取消固定」再翻译' });
       continue;
     }
@@ -6912,6 +7469,7 @@ async function translateSelected(instanceIds) {
     if (typeof registerKeptBrands === 'function') registerKeptBrands(raw);
     // 整名在保英文名单里 → 点了「立即翻译」也不该送模型：模型只会原样退回，
     // 旧代码把它记成成功并报「1 条成功」，界面一动不动（2026-10-29 真机）。
+    if (typeof keptModsFor === 'function' && keptModsFor(found.table, found.gameId)?.ids.has(String(found.modId))) { kept.push(raw); continue; }
     if (typeof isKnownBrand === 'function' && isKnownBrand(raw)) { kept.push(raw); continue; }
     // 右键是用户亲手点的「再来一次」—— 唯一能突破有界退让的出口。
     // 不清账的话：批量路径试满 3 次拉黑后，右键也只会静默跳过，用户看到的就是
@@ -6933,6 +7491,7 @@ async function translateSelected(instanceIds) {
   running = true;
   kickDomLayer('selected');
   try {
+    // 预检和模型请求期间保留英文保护，仅在该条写回时解除。
     let applied = 0;
     let cacheOnlyOk = 0;   // 0.19 D4：只入缓存的成功条数（不算贴屏成功，但算本轮有进展）
     let failed = 0;
@@ -6963,7 +7522,9 @@ async function translateSelected(instanceIds) {
       return { applied, cacheOnlyOk, failed, none: applied === 0 && cacheOnlyOk === 0, kept: kept.length };
     }
     // 右键是用户主动点的（manual=true）：模型连不上就弹窗说清是哪一种原因
-    if (!(await gateModel(true, '翻译'))) {
+    const readyModel = await gateModel(true, '翻译');
+    if (requestCfg.runtimeSignal?.aborted) return { applied, failed, cancelled: true, error: NAME_PROVIDER_CHANGED };
+    if (!readyModel) {
       const d = describePreflight(lastPreflight);
       return { applied, failed, error: '模型接口未就绪：' + ((d && d.short) || '未知原因') };
     }
@@ -7002,11 +7563,32 @@ async function translateSelected(instanceIds) {
     // F-022-16（0.22）：与 translate() 同口径 —— 事后把格式拒收从「没译成中文」里摘出来
     const failedIdx = new Set();
     const failWhy = new Map();
+    const writeSelected = (item, value) => {
+      const write = () => item.dlId ? applyDownloadTranslation(item, value) : applyTranslation(item, value);
+      if (typeof readRestoredRows !== 'function') return write();
+      const key = item.dlId != null ? restoreKey(null, item.dlId) : restoreKey(item.gameId, item.modId);
+      const before = readRestoredRows();
+      if (!before[key]) return write();
+      if (!value) return write();
+      if (!resumeNames([item])) { lastApplyFail = 'write'; return false; }
+      let displayed = false;
+      try {
+        const ok = write();
+        displayed = ok && appliedDisplayed(item);
+        return ok;
+      } finally {
+        if (!displayed && !saveRestoredRows(before)) {
+          useRestoredRows(before);
+          notify({ id: 'modname-zh-save-blocked', type: 'error', title: '无法恢复还原名单', message: CFG_SAVE_ERROR });
+        }
+      }
+    };
     const applyOne = (k, zh) => {
+      if (requestCfg.runtimeSignal?.aborted) return;
       if (k < 0 || k >= pending.length || appliedIdx.has(k)) return;
       appliedIdx.add(k);
       const item = pending[k];
-      const okOne = item.dlId ? applyDownloadTranslation(item, zh) : applyTranslation(item, zh);
+      const okOne = writeSelected(item, zh);
       if (okOne) { if (appliedDisplayed(item)) applied++; else cacheOnlyOk++; }
       else { failed++; failedIdx.add(k); failWhy.set(k, lastApplyFail); unsat(lastApplyFail); }
     };
@@ -7018,13 +7600,14 @@ async function translateSelected(instanceIds) {
     // F-019-33：与 translate() 同一口径的第 11 参；301 的 pending 里可能有下载行，
     // 纠正时要按 item.dlId 走同一条 apply 分支，不能只认 applyTranslation。
     const onCorrection = (idxs, vals) => {
+      if (requestCfg.runtimeSignal?.aborted) return;
       for (let k = 0; k < idxs.length; k++) {
         const i = idxs[k];
         if (i < 0 || i >= pending.length) continue;
         const item = pending[i];
         try {
           const okOne = vals[k] == null ? false
-            : (item.dlId ? applyDownloadTranslation(item, vals[k]) : applyTranslation(item, vals[k]));
+            : writeSelected(item, vals[k]);
           if (!okOne && typeof dropTranslation === 'function') {
             dropTranslation(item.raw);
             log('info', 'cross group correction dropped', { en: String(item.raw || '').slice(0, 60) });
@@ -7034,10 +7617,15 @@ async function translateSelected(instanceIds) {
     };
     let results;
     try {
-      results = await core.translateConcurrently(cfg, cache, selTexts, lanes, h.onProgress,
+      results = await core.translateConcurrently(requestCfg, cache, selTexts, lanes, h.onProgress,
         'mod', h.onItem, h.onGroup, selKey, onGroupDone, onCorrection);
     } finally {
       h.end();
+    }
+    if (requestCfg.runtimeSignal?.aborted) {
+      log('info', 'name translation cancelled', { applied, cacheOnlyOk, total: selTexts.length, from: 'selected' });
+      if (applied || cacheOnlyOk) saveJson(CACHE_PATH, cache, 'selected partial before cancellation');
+      return { applied, failed, cancelled: true, error: NAME_PROVIDER_CHANGED };
     }
     for (let k = 0; k < pending.length; k++) {
       if (!appliedIdx.has(k)) {
@@ -7104,7 +7692,8 @@ async function healStaleDisplayNames(state) {
       const a = mod.attributes || {};
       const cur = String(a.customFileName || a.name || a.logicalFileName || '').trim();
       if (!cur || !CJK.test(cur)) continue;      // 纯英文归正常翻译流程，自愈不插手
-      if (isFixedMod(modId)) continue;           // 固定名单：翻译/自愈/同步全不碰（0.18）
+      if (typeof restoredRow === 'function' && restoredRow(gameId, modId)) continue;
+      if (isFixedMod(modId, gameId)) continue;           // 固定名单：翻译/自愈/同步全不碰（0.18）
       // 记账键用 **modId**（Vortex 的稳定内部 ID）：
       //   · 永不变 —— 显示名/英文原名都可能随译文或版本变，ID 不会；
       //   · 不含中文 —— 以前拿半中半英的显示名当键（sh:Kpop佐伊EVE），封杀后再也对不上；
@@ -7125,6 +7714,8 @@ async function healStaleDisplayNames(state) {
         }
         continue;                                // 干净译文还没有 → 不动，交给「立即翻译全部」重翻
       }
+      // 半中半英也可能是用户命名。仅修复与本行旧缓存逐字相符的自定义名。
+      if (a.customFileName && (!baseForFail || cache[cacheKeyOf(baseForFail)] !== cur)) continue;
       if (!healWorthy(cur)) continue;            // 已合格 / 无残留 → 不动
       const strict = badlyUnfinished(cur);
       let zh = '';
@@ -7239,7 +7830,8 @@ async function syncAllDisplayNamesFromCache(state, opts) {
       // 缓存键是**英文原名**，中文 disp 查缓存恒不命中，等于每个中文名都该报一条纯噪。
       // 既然这里已决定「含汉字即尊重现有名」，就删掉这条诊断，不留空壳。
       if (CJK.test(disp)) continue;
-      if (isFixedMod(modId)) continue;         // 固定名单：同步不碰（0.18）
+      if (typeof restoredRow === 'function' && restoredRow(gameId, modId)) continue;
+      if (isFixedMod(modId, gameId)) continue;         // 固定名单：同步不碰（0.18）
       const bases = englishBaseNameOf(mod, modId, dupSet);
       if (!Array.isArray(bases)) continue;
       // bases 空 = 连候选名都取不到 —— 列 attributes 才能看 Vortex 到底存了什么
@@ -7308,14 +7900,17 @@ async function healStaleDownloadNames(state, only) {
   // 另两个调用点（translateAllFresh / 启动自愈）不传 only，仍按全表，语义不变。
   const onlySet = Array.isArray(only) ? new Set(only) : null;
   let n = 0;
+  const edited = typeof downloadEditGuard === 'function' && downloadEditGuard();
   for (const dlId of Object.keys(files)) {
     if (onlySet && !onlySet.has(dlId)) continue;
+    if (typeof restoredRow === 'function' && restoredRow(null, dlId)) continue;
     const f = files[dlId] || {};
     // 判据 = 界面真正显示的那串。以前读 modInfo.name —— 那是我们写的字段，
     // 表格根本不渲染它，于是自愈通道永远在看一份「没人看的副本」。
     const cur = downloadShownNameOf(f);
     if (!cur) continue;
     if (!CJK.test(cur)) continue;                 // 纯英文 → 批量翻译的活，自愈不插手
+    if (edited && edited(dlId, f)) continue;
     // 自愈门槛：与 mods 表那条通道（healStaleDisplayNames）用同一个判据 healWorthy。
     // 以前这里是 `if (modNameOk(cur)) continue;` —— 语义是反的坑：modNameOk 真值 =
     // 「合格、跳过」，healWorthy 真值 = 「值得救、继续」，所以必须写成 `!healWorthy`。
@@ -7379,7 +7974,7 @@ async function healStaleDownloadNames(state, only) {
     }
     // 只写 modInfo.name —— 安全字段。界面靠 DOM 层从 cache 贴，
     // 绝不写 nexus.fileInfo.name（会触发 Vortex 的 fuzzRatio 拼名，见 PITFALLS P-NAME-03）。
-    if (!setDownloadShownName(dlId, zh)) {
+    if (!setDownloadShownName(dlId, zh, true)) {
       bumpNameFail(failKey, cfg && cfg.provider && cfg.provider.model, cur);
       continue;
     }
@@ -7496,7 +8091,7 @@ function makeSettingsComponent() {
       // 和「出厂配置」就是同一个对象，后面任何赋值都会污染它。
       // 同上：设置页 init 会拿磁盘值重建 state.cfg，不先落盘会把刚填的内容回退掉
       flushCfgWrite();
-      const loaded = readJson(CONFIG_PATH, null) || JSON.parse(JSON.stringify(DEFAULT_CFG));
+      const loaded = (!cfgUnsaved && readJson(CONFIG_PATH, null)) || JSON.parse(JSON.stringify(cfg || DEFAULT_CFG));
       this.state = {
         cfg: loaded,
         // 数值输入框的本地草稿：输入过程中不写配置、不做范围纠正，
@@ -7572,6 +8167,7 @@ function makeSettingsComponent() {
 
     componentWillUnmount() {
       this._alive = false;
+      this._modelRequest = null;
       if (this._tick) clearInterval(this._tick);
       if (this._clearDomTimer) clearTimeout(this._clearDomTimer);
     }
@@ -7583,14 +8179,17 @@ function makeSettingsComponent() {
       const next = Object.assign({}, JSON.parse(JSON.stringify(DEFAULT_CFG)), this.state.cfg, patch);
       this.setState({ cfg: next });
       const ppBase = (patch && patch.provider) || {};
-      if (typeof ppBase.baseUrl === 'string' && String(ppBase.baseUrl || '').trim().replace(/\/+$/, '') !== prevBase) {
+      if (typeof ppBase.baseUrl === 'string' && String(ppBase.baseUrl || '').trim().replace(/\/+$/, '') !== prevBase || (patch.provider && JSON.stringify(patch.provider) !== JSON.stringify(cfg.provider))) {
+        this._modelRequest = null;
         this.setState({ models: { loading: false, ids: null, err: '', code: '', at: 0 } });
       }
       // 防抖写盘：只推迟写文件，内存 cfg 仍立刻更新（连内存一起延迟会让「填完就点翻译」用旧配置）
+      const previous = JSON.stringify(cfg.provider || {});
       scheduleCfgWrite();
       Object.assign(cfg, next); // 保持同一引用，DOM 层与翻译层才能即时读到新配置
       mergeRuntimeTerms();      // 用户在设置页改术语后，游戏名对照不能被 16 条覆盖掉
       // 改了接口地址/密钥/模型名 → 上一次的预检结论作废，否则 10 秒内还按旧地址拦人
+      if (typeof syncRuntimeProvider === 'function') syncRuntimeProvider(previous);
       preflightCache = { at: 0, res: null };
       // F-023-06（用户 10:17 提出的换模型场景）：模型换了但 extraBody 是照旧模型
       // 查文档填的，对新模型可能无效甚至 400。改模型时若已填指令，提示复查一次。
@@ -7658,6 +8257,8 @@ function makeSettingsComponent() {
      *      不能说「没模型」，否则用户会跑去换地址。
      *   ③ 连不上时直接复用预检的结论（同一个 d.short），不另造一套说法。 */
     async listModels() {
+      if (typeof settingsReady === 'function' && !settingsReady()) { this.flash(CFG_SAVE_ERROR, false); return; }
+      const request = this._modelRequest = {};
       const p = (this.state.cfg && this.state.cfg.provider) || {};
       const base = String(p.baseUrl || '').trim().replace(/\/+$/, '');
       if (!base) {
@@ -7668,7 +8269,7 @@ function makeSettingsComponent() {
       let r;
       try { r = await probeOnce(base, String(p.model || '').trim(), p.apiKey || ''); }
       catch (e) { r = { ok: false, code: 'neterr', base, detail: String(e).slice(0, 80) }; }
-      if (!this._alive) return;
+      if (!this._alive || this._modelRequest !== request) return;
       if (r.ok === false) {
         const d = describePreflight(r);
         const shortMsg = (d && d.short) || '取不到模型列表';
@@ -7699,10 +8300,13 @@ function makeSettingsComponent() {
      *  清单是临时诊断结果，必须能主动收起来，否则它会一直占着设置页半屏。
      *  只清 state，不写盘、不影响已填进「模型名」的值。 */
     closeModelList() {
+      this._modelRequest = null;
       this.setState({ models: { loading: false, ids: null, err: '', code: '', at: 0 } });
     }
 
     async test() {
+      if (typeof settingsReady === 'function' && !settingsReady()) { this.flash(CFG_SAVE_ERROR, false); return; }
+      const generation = preflightCache;
       this.setState({ testing: true, busy: 'test' });
       this.flash('… 正在连模型', true);
       try {
@@ -7712,6 +8316,7 @@ function makeSettingsComponent() {
         // 第一步：分类探活（0.16.5）。预检能说出「服务没启动 / 密钥被拒 / 模型名不在列表」，
         // 而下面那条测试翻译只能说「没收到有效译文」—— 用户正是被那句话带去查错地方。
         const pre = await modelPreflight(true);
+        if (generation !== preflightCache || pre.code === 'superseded') return;
         lastPreflight = pre;
         // ⚠ 这里**不许**顺手去查模型清单（2026-12-09 22:0x 用户实测打回）：
         //   原话「没填模型名点测试连接，会直接触发那个获取可用模型的功能……有的服务厂商不让获取模型呢」。
@@ -7740,6 +8345,7 @@ function makeSettingsComponent() {
         const probe = Object.assign({}, c, { provider: Object.assign({}, p, { model }), batchSize: 5 });
         const PROBE_TEXT = 'Dynamic Grass - Next Gen';
         const out = await core.translateBatch(probe, {}, [PROBE_TEXT]);
+        if (generation !== preflightCache) return;
         // translateBatch 失败时不抛异常、只返回含 null 的数组。以前这里照样拼出
         // 「✓ 连接正常（模型: X），示例: 空」——用户按提示去查模型，而真正错的是接口地址。
         // 0.20 F-020-01：判据从「译文必须与原文不同」改成「有没有返回非空文本」。
@@ -8307,6 +8913,7 @@ function makeSettingsComponent() {
               // 否则旁边「立即翻译」已变灰、这个按钮自己还可点，同一行状态互相矛盾。
               // F-019-41：key 与「立即翻译」分开（'clear' vs 'translate'），否则点任一个
               // 两个按钮都显示「翻译中… / 清空重翻中…」，用户看到两条都在进行。
+              if (!settingsReady()) { this.flash(CFG_SAVE_ERROR, false); return; }
               this.setState({ busy: 'clear' });
               const before = {
                 dom: Object.keys(domCache).filter((k) => typeof domCache[k] === 'string' && k !== '_ver').length,
@@ -8316,6 +8923,7 @@ function makeSettingsComponent() {
               };
               // 保留 _ver：手动清空后同版本内还能从 seed 恢复，删了就会被当成
               // 「跨版本」连 seed 一起跳过（那是升级才有的待遇）
+              if (typeof domRevertRef === 'function') domRevertRef();
               Object.keys(domCache).forEach((k) => { if (k !== '_ver') delete domCache[k]; });
               const okDomPurge = saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge');
               // 不能写包内的 domCache.seed.json：扩展目录是只读静态资源区，
@@ -8427,23 +9035,10 @@ function makeSettingsComponent() {
                 this.setState({ busy: 'clearDom' });
                 const before = Object.keys(domCache)
                   .filter((k) => k !== '_ver' && typeof domCache[k] === 'string').length;
-                // 顺序不能颠倒：先建「译文 → 原文」反查表，把屏幕上已经是中文的节点还原成英文，
-                // 再清 domCache。反了的话原文只剩在已删的键里，屏幕上那些中文就永久卡住
-                // —— 重扫时 looksChinese 判 has-cjk 直接跳过，永远不会重翻（实测）。
-                const rev = new Map();
-                for (const k of Object.keys(domCache)) {
-                  if (k === '_ver') continue;
-                  const v = domCache[k];
-                  if (typeof v !== 'string') continue;
-                  const t = v.trim();
-                  if (!t || t === k) continue;
-                  // 一译多源时取第一条即可：还原只是为了让英文重新进翻译流程，
-                  // 拿哪个同义原文都能翻回同一句中文。
-                  if (!rev.has(t)) rev.set(t, k);
-                }
+                // 仅回滚本扩展实际写过且未被宿主修改的节点。
                 let reverted = 0;
                 if (typeof domRevertRef === 'function') {
-                  try { reverted = domRevertRef(rev) || 0; } catch (e) { log('warn', 'revert dom texts fail', String(e)); }
+                  try { reverted = domRevertRef() || 0; } catch (e) { log('warn', 'revert dom texts fail', String(e)); }
                 }
                 Object.keys(domCache).forEach((k) => { if (k !== '_ver') delete domCache[k]; });
                 const okDomPurgeOnly = saveJson(DOM_CACHE_PATH, domCache, 'dom cache purge only');
@@ -8483,13 +9078,16 @@ function makeSettingsComponent() {
             disabled: running === true,
             onClick: () => {
             try {
-              // v16 F-v16-08：还原会 dispatch 写回状态层并 dropTranslation 删缓存键，
+              // 还原会写回显示名和保存还原选择，
               // 翻译进行中调用会跟正在落盘的译文互相覆盖。与「清空重翻」同款 running 守卫。
               if (running) { this.flash('正在翻译中，等这一轮跑完再还原英文名', false); return; }
-              const n = restoreAll(contextRef.api.getState());
-              this.setState({ stats: { dom: this.state.stats.dom, mod: 0, fail: this.state.stats.fail } });
+              const report = {};
+              const n = restoreAll(contextRef.api.getState(), report);
+              if (report.failed) { this.flash('已还原 ' + n + ' 条，另有 ' + report.failed + ' 条写入失败，请重试。', false); return; }
+              if (report.backupPending) { this.flash('已还原 ' + n + ' 条，另有 ' + report.backupPending + ' 条保留了原名备份。再次还原可重试清理。', false); return; }
+              if (report.unknown) { this.flash('已还原 ' + n + ' 条，另有 ' + report.unknown + ' 条缺可靠原名，保留未动。', true); return; }
               // 只发一条：flash 已经走铃铛，再 notify 就是同义两条
-              this.flash(n > 0 ? `✓ 已还原 ${n} 个模组为英文原名` : '✓ 没有需要还原的模组（现在都是英文原名）', true);
+              this.flash(n > 0 ? `✓ 已还原 ${n} 条为英文原名` : '没有找到可还原的英文原名', true);
             } catch (e) {
               this.flash('✗ 还原失败：' + String(e).slice(0, 60), false);
             }
@@ -8507,7 +9105,7 @@ function makeSettingsComponent() {
             } catch (e) {
               this.flash('✗ 清空失败：' + String(e).slice(0, 60), false);
             }
-          } }, `清空保留英文词表${userKeepList().length ? `（${userKeepList().length} 条）` : ''}`),
+          } }, `清空保留英文词表${keepCount() ? `（${keepCount()} 条）` : ''}`),
           h('button', {
             style: (running === true) ? btnStyleBusy : btnStyle,
             disabled: running === true,
@@ -8572,20 +9170,18 @@ function makeSettingsComponent() {
         //      实时队列/诊断面板顶到屏幕外，小窗口点了按钮像没反应）----
         this.state.fixedOpen ? (() => {
           let ids = [];
-          try { ids = fixedModList(); } catch (e) { /* 读失败按空名单显示 */ }
+          try { ids = fixedModList(); } catch (e) { return h('div', null, '无法读取 fixed.json，请检查文件格式和权限后重试。'); }
           let modsRoot = {};
           try { modsRoot = ((contextRef.api.getState() || {}).persistent || {}).mods || {}; } catch (e) { /* 状态异常就都按已卸载显示 */ }
-          const rows = ids.map((mid) => {
-            let disp = '';
-            for (const g of Object.keys(modsRoot)) {
-              const m = (modsRoot[g] || {})[mid];
-              if (m) {
-                const a = m.attributes || {};
-                disp = String(a.customFileName || a.modName || a.name || a.logicalFileName || '').trim();
-                break;
-              }
-            }
-            return { mid, disp: disp || ('（已卸载）' + String(mid).slice(0, 18)) };
+          const rows = ids.map((entry) => {
+            const gameId = typeof entry === 'string' ? null : entry.gameId;
+            const mid = gameId ? entry.modId : entry;
+            const mod = gameId && (modsRoot[gameId] || {})[mid];
+            const a = (mod && mod.attributes) || {};
+            const name = String(a.customFileName || a.modName || a.name || a.logicalFileName || mid).trim();
+            const hint = !gameId ? '旧记录，游戏待识别' : entry.legacy ? '旧名单重号，请确认' : !mod ? '已卸载' : '';
+            const disp = (gameId ? '【' + gameId + '】' : '') + (hint ? '（' + hint + '）' : '') + name;
+            return { gameId, mid, disp };
           });
           return h('div', {
             style: {
@@ -8596,14 +9192,14 @@ function makeSettingsComponent() {
             h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 } },
               h('span', { style: { opacity: 0.75 } },
                 rows.length
-                  ? `已固定名字 ${rows.length} 个：翻译/自愈/同步全不碰这些条目；要恢复翻译点右侧「取消固定」`
+                  ? `已固定名字 ${rows.length} 个：翻译/自愈/同步全不碰这些条目；要恢复翻译点右侧「取消固定」。旧名单重号会分别列出，请取消不需要固定的游戏`
                   : '已固定名字：0 个。在模组页右键某条模组 →「固定当前名字」，它就会列在这里（锁定当前译名，重翻也不动）；想恢复翻译在这里一键取消'),
               h('span', {
                 style: { cursor: 'pointer', padding: '0 8px', opacity: 0.8, fontSize: 15, lineHeight: 1.2, flexShrink: 0 },
                 onClick: () => this.setState({ fixedOpen: false, tick: Date.now() }),
                 title: '关闭',
               }, '✕')),
-            rows.map((r) => h('div', { key: r.mid, style: { display: 'flex', alignItems: 'center', gap: 10 } },
+            rows.map((r) => h('div', { key: JSON.stringify([r.gameId, r.mid]), style: { display: 'flex', alignItems: 'center', gap: 10 } },
               h('span', {
                 style: { flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 460, opacity: 0.9 },
                 title: r.disp,
@@ -8612,7 +9208,7 @@ function makeSettingsComponent() {
                 style: { fontSize: 11, padding: '1px 10px', cursor: 'pointer', flexShrink: 0 },
                 onClick: () => {
                   try {
-                    fixModName(r.mid, false);
+                    fixModName(r.mid, false, r.gameId);
                     this.setState({ tick: Date.now() });
                     this.flash(`✓ 已取消固定「${r.disp.slice(0, 24)}」，这条以后照常翻译`, true);
                   } catch (e) {
@@ -8657,7 +9253,7 @@ function makeSettingsComponent() {
           h('div', null, '「立即翻译（只补缺的）」补齐当前缺译文的、失败的、被放弃的名字；已有译文与界面文本都不动。'),
           h('div', null, '「清空缓存并全部重翻（强制）」把界面文本与模组名译文一起清掉重来，失败的和已放弃的一并重试；出厂词库、词级固定译名表、模型配置、保留英文名单都不动。'),
           h('div', null, '「清空浏览页缓存（只清页面文本）」只清浏览页 / 页面文本那一份译文（domCache），模组名译文与失败账本都不动 —— 只改浏览页那几条时用它，不用陪跑整轮重翻。'),
-          h('div', null, '「还原全部英文名」只把模组显示名改回英文，不删任何译文缓存。'),
+          h('div', null, '「还原全部英文名」保留译文缓存，重启后仍显示英文。只补缺和工具栏翻译保留英文，选中重翻只解除所选项，强制全部重翻解除全部还原选择。固定的名字和无法确认原名的下载记录保持不动。'),
           h('div', null, '「清空保留英文词表」只清你自己右键保留的那份，出厂词库不动。'),
           h('div', null, '「自检」列出本页还有哪些英文没翻，只读，不发请求、不改缓存。'),
           h('div', null, '「实时队列」看正在翻哪一条、还剩多少、模型有没有响应；模型挂了会在这里写明。'),
@@ -8681,6 +9277,7 @@ function makeSettingsComponent() {
                 h('br'),
                 '去 设置 → 界面 → 语言 选「中文（简体）」，然后重启 Vortex。');
             }
+            if (L.disabled) return '状态：已停用接管，重启后保持停用。手动重建可恢复接管。';
             return L.active
               ? `状态：已接管 · ${(L.manifest && L.manifest.entries) || 0} 条词条 · 单个 common.json${zhUi ? '' : '（界面语言未确认）'}`
               : '状态：未接管（点下方「重建界面语言包」后重启 Vortex）';
@@ -8691,6 +9288,13 @@ function makeSettingsComponent() {
           h('button', { style: btnStyle, onClick: () => {
             try {
               const r = ensureLocalePack(false);
+              if (!r || !r.ok) {
+                const why = r && r.conflicts && r.conflicts.length ? '保留了归属不明或已修改的文件：' + r.conflicts.join('、')
+                  : '未能写入语言包，请检查目录权限和磁盘空间。';
+                this.setState({ loc: localePack.status({ userData: localePack.resolveUserData(va), selfDir: EXT_DIR }), locMsg: '× 重建失败：' + why });
+                this.flash('重建失败：' + why, false);
+                return;
+              }
               const st = localePack.status({ userData: localePack.resolveUserData(va), selfDir: EXT_DIR });
               this.setState({
                 loc: st,
@@ -8708,19 +9312,14 @@ function makeSettingsComponent() {
           } }, '重建界面语言包'),
           h('button', { style: btnStyle, onClick: () => {
             try {
-              const r = localePack.restore({ userData: localePack.resolveUserData(va) });
+              const r = localePack.restore({ userData: localePack.resolveUserData(va), historyPath: LOG_PATH });
               const st = localePack.status({ userData: localePack.resolveUserData(va), selfDir: EXT_DIR });
-              this.setState({
-                loc: st,
-                locMsg: r.keptPack
-                  ? `未删除 common.json：无法确认它是本扩展写的（manifest 缺失或哈希不符）。如确认要删，请手动删除 ${r.dir} 下的 common.json`
-                  : `已移除接管：删除 ${r.removed} 个文件${r.restoredFrom ? '，并已从备份还原' : ''}。重启 Vortex 生效。`,
-              });
-              this.flash(r.keptPack
-                ? '△ 未能确认 common.json 的归属，已保留不动（详见下方说明）'
-                : (r.removed > 0
-                  ? `✓ 已移除接管：删除 ${r.removed} 个文件${r.restoredFrom ? '，并已从备份还原' : ''}，重启 Vortex 后还原英文界面`
-                  : '✓ 本来就没接管，无需移除'), !r.keptPack);
+              const msg = r.ok
+                ? '已停用语言包接管。重启后使用原有语言设置，点「重建界面语言包」可重新接管。'
+                : (r.conflicts && r.conflicts.length ? '未完成还原，保留有冲突的文件：' + r.conflicts.join('、')
+                  : '还原失败，请检查备份、目录权限与磁盘空间。');
+              this.setState({ loc: st, locMsg: msg });
+              this.flash(msg, !!r.ok);
             } catch (e) {
               this.setState({ locMsg: '× 移除失败：' + String(e).slice(0, 60) });
               this.flash('✗ 移除失败：' + String(e).slice(0, 60), false);
@@ -8756,6 +9355,21 @@ function makeSettingsComponent() {
 
 function main(context) {
   contextRef = context;
+  let pendingCacheVersion = '';
+  function resetVersionCache(version, state, startupReady = false) {
+    pendingCacheVersion = version;
+    if (Object.keys(cache).some(k => k.startsWith('dlname:'))) {
+      // 注册期可能只拿到空的初始表，等宿主启动回调再认定没有历史下载。
+      if (!startupReady && !Object.keys(state?.persistent?.downloads?.files || {}).length) return;
+      if (!preserveDownloadNames(state)) return;
+    }
+    const next = asDict({ _ver: version, _rebuild: 1 });
+    if (!saveJson(CACHE_PATH, next, 'cache reset for new version')) return;
+    cache = next;
+    pendingCacheVersion = '';
+    cacheRebuildPending = true;
+    log('info', 'cache reset for new version', { version });
+  }
   try { React = require('react'); } catch (e) {
     earlyLog('error', 'react missing', String(e));
   }
@@ -8948,11 +9562,8 @@ function main(context) {
           // 25 秒才发起 —— 清空后这段时间退出 Vortex，标志就丢了；下次启动 _ver 已匹配，
           // 既不清也不建，缓存空着没人管（界面靠 customFileName 撑着，看不出来）。
           // 所以标志跟 _ver 一起写进 cache.json，启动时读到就续。
-          cache = asDict({ _ver: extVer, _rebuild: 1 });
-          if (saveJson(CACHE_PATH, cache, 'cache reset for new version')) {
-            log('info', 'cache reset for new version', { version: extVer });
-          }
-          cacheRebuildPending = true;
+          cacheRebuildPending = false;
+          resetVersionCache(extVer, safeGetState(contextRef));
         }
         // give-up 记账（nameFail.json）同样按版本作废（0.16.5）。
         // 它是「这条试满 NAME_FAIL_MAX 次就别再烧模型」的账本，TTL 7 天、**跨版本存活**。
@@ -9060,18 +9671,21 @@ function main(context) {
     try {
       const state = contextRef.api.getState();
       const modsRoot = (state.persistent && state.persistent.mods) || {};
+      const activeGameId = activeNameGame(state);
       // v16 F-v16-03：一次建反查索引，别对每个 selected id 做全表双循环。
       // 旧规则是「mid 或 m.id 等于 id，按 game 遍历顺序取第一个命中」，索引用
-      // has() 守卫保持同样优先级；cond 每次菜单打开实时求值，4 个 cond × 50 条
+      // 现在优先活动游戏，无法确定游戏且重号时不选。cond 每次菜单打开实时求值，4 个 cond × 50 条
       // 以前 = 200 次全表扫描，现在每次调用只扫一遍 modsRoot。
       const byId = new Map();
-      for (const g of Object.keys(modsRoot)) {
+      for (const g of activeGameId ? [activeGameId] : Object.keys(modsRoot)) {
         for (const mid of Object.keys(modsRoot[g] || {})) {
           const m = modsRoot[g][mid] || {};
-          const hit = { modId: mid, mod: m };
+          const hit = { gameId: g, modId: mid, mod: m };
           if (!byId.has(mid)) byId.set(mid, hit);
+          else if (!activeGameId && byId.get(mid)?.gameId !== g) byId.set(mid, null);
           const alt = String(m.id == null ? '' : m.id);
           if (alt && !byId.has(alt)) byId.set(alt, hit);
+          else if (alt && !activeGameId && byId.get(alt)?.gameId !== g) byId.set(alt, null);
         }
       }
       const out = [];
@@ -9096,12 +9710,66 @@ function main(context) {
       return !found.length || found.some((f) => !pred(f));
     } catch (e) { return true; }
   };
-  const isFixedSel = (f) => isFixedMod(f.modId);
+  // 同标题的安装项只改选中行。共享译文仍供其他行使用，不加入全局词表。
+  const instanceAction = (keep) => {
+    const groups = new Map();
+    for (const [game, table] of Object.entries(safeGetState(contextRef)?.persistent?.mods || {})) {
+      for (const [id, mod] of Object.entries(table || {})) {
+        if (!mod) continue;
+        const title = normKey(rawNameOf(mod));
+        if (!title) continue;
+        if (!groups.has(title)) groups.set(title, []);
+        groups.get(title).push(restoreKey(game, id));
+      }
+    }
+    return ({ gameId, modId, mod }) => {
+      const names = userKeepList();
+      const key = restoreKey(gameId, modId);
+      const raw = rawNameOf(mod);
+      const group = groups.get(normKey(raw)) || [];
+      const prior = userKeepList.instances?.[key];
+      if (!prior && group.length < 2) return null;
+      const legacy = names.some(n => normKey(n) === normKey(raw));
+      if (keep && (prior || legacy)) return true;
+      if (!keep && !prior && !legacy) return false;
+      const previous = mod.attributes?.customFileName;
+      const original = restoreModOriginal(mod) || raw;
+      if (!original || CJK.test(original)) return false;
+      const rows = { ...userKeepList.instances };
+      // 旧版按标题保留，首次取消时把其他安装项的保护转为逐行记录。
+      if (legacy) for (const k of group) rows[k] ||= {};
+      if (keep) rows[key] = { previous, original };
+      else delete rows[key];
+      const next = Object.keys(rows).length ? rows : undefined;
+      const remaining = legacy ? names.filter(n => normKey(n) !== normKey(raw)) : names;
+      const value = keep ? original : (prior?.previous || nameCacheOf(raw));
+      const save = (names, instances) => saveJson(USER_KEEP_PATH,
+        { ver: extVerOf(), at: Date.now(), names, instances }, 'userKeep instance');
+      if (!save(remaining, next)) return false;
+      const old = userKeepList.instances;
+      userKeepList.instances = next;
+      if (value && previous !== value && (keep || previous === (prior?.original || original))
+          && !dispatch('customFileName', gameId, modId, value)) {
+        userKeepList.instances = old;
+        save(names, old);
+        return false;
+      }
+      if (legacy) {
+        userKeepArr = remaining;
+        mergeRuntimeTerms();
+      }
+      if (!keep && !value) translateSelected([modId]).catch(e => log('warn', 'unkeep instance', String(e)));
+      return true;
+    };
+  };
+  const isFixedSel = (f) => isFixedMod(f.modId, f.gameId);
   // #39/v14-P3-7：判据源与 301/translateSelected 同源（bases[0] 自洽候选）—— 以前用
   // rawNameOf（originalName 优先），originalName 被污染时菜单判据与点击动作分叉
   // （菜单显示「保留英文」，点下去记的是污染名）。bases 为空回退 rawNameOf。
   const isKeptSel = (f) => {
     const b0 = (typeof englishBaseNameOf === 'function' ? (englishBaseNameOf(f.mod, f.modId)[0] || '') : '');
+    userKeepList();
+    if (userKeepList.instances?.[restoreKey(f.gameId, f.modId)]) return true;
     return isKeptName(b0 || rawNameOf(f.mod) || displayNameOf(f.mod));
   };
 
@@ -9120,7 +9788,7 @@ function main(context) {
       const miss = normSelection(ids).length - found.length;
       let done = 0, already = 0, lastDisp = '';
       for (const f of found) {
-        const r = fixModName(f.modId, true);
+        const r = fixModName(f.modId, true, f.gameId);
         if (r.already) already++;
         else { done++; lastDisp = String((f.mod.attributes || {}).customFileName || '').trim(); }
       }
@@ -9133,7 +9801,10 @@ function main(context) {
         notify({ id: 'modname-zh-fix', type: 'info', displayMS: 6000, title: '没能定位到模组', message: '只能用在模组行上' });
       }
       return done + already > 0 ? { done, already, miss } : null;
-    } catch (e) { log('warn', 'fix name action', String(e)); }
+    } catch (e) {
+      log('warn', 'fix name action', String(e));
+      notify({ id: 'modname-zh-fix-error', type: 'error', title: '固定名单更新未完成', message: String(e.message || e).slice(0, 100) });
+    }
     return null;
   }, condAnyNot(isFixedSel));
   reg('mods-action-icons', 305, 'settings', '取消固定', (ids) => {
@@ -9144,7 +9815,7 @@ function main(context) {
       const miss = normSelection(ids).length - found.length;
       let done = 0, already = 0;
       for (const f of found) {
-        const r = fixModName(f.modId, false);
+        const r = fixModName(f.modId, false, f.gameId);
         if (r.already) already++;
         else done++;
       }
@@ -9157,7 +9828,10 @@ function main(context) {
         notify({ id: 'modname-zh-unfix', type: 'info', displayMS: 6000, title: '没能定位到模组', message: '只能用在模组行上' });
       }
       return done + already > 0 ? { done, already, miss } : null;
-    } catch (e) { log('warn', 'unfix name action', String(e)); }
+    } catch (e) {
+      log('warn', 'unfix name action', String(e));
+      notify({ id: 'modname-zh-fix-error', type: 'error', title: '固定名单更新未完成', message: String(e.message || e).slice(0, 100) });
+    }
     return null;
   }, condAny(isFixedSel));
   reg('mods-action-icons', 300, 'settings', '一键重翻全部模组名', () => translateAllFresh(undefined, undefined, { manual: true }));
@@ -9169,6 +9843,7 @@ function main(context) {
       // #39/v14-P2-3：统一反查（同 304）
       const found = modsFromSelection(ids);
       const miss = normSelection(ids).length - found.length;
+      const applyInstance = instanceAction(true);
       let keptN = 0, failN = 0, fixedSkipN = 0;
       // 0.19 D1：批量模式——逐条只入内存，循环完一次性重建词表 / 扫表 / 落盘
       const batchNames = [];
@@ -9176,7 +9851,9 @@ function main(context) {
         for (const f of found) {
           // 固定名单（0.18）：固定条目连词表也不记 —— 名字已冻结，
           // 「保留英文」写进去也无法生效，只会让用户以为它还在管事
-          if (isFixedMod(f.modId)) { fixedSkipN++; continue; }
+          if (isFixedMod(f.modId, f.gameId)) { fixedSkipN++; continue; }
+          const result = applyInstance(f);
+          if (result !== null) { if (result) keptN++; else failN++; continue; }
           const r = keepNameEn(rawNameOf(f.mod) || displayNameOf(f.mod), { batch: true });
           if (r && r.kept) { keptN++; if (r.name) batchNames.push(r.name); }
           else failN++;
@@ -9206,13 +9883,16 @@ function main(context) {
       // #39/v14-P2-3：统一反查（同 304）
       const found = modsFromSelection(ids);
       const miss = normSelection(ids).length - found.length;
+      const applyInstance = instanceAction(false);
       let removedN = 0, notInN = 0, fixedSkipN = 0;
       const names = [];
       try {
         for (const f of found) {
           // 固定名单（0.18）：取消保留的重翻会被 collectTargets 拦到「nothing to do」
           // 只写日志——用户看到的却是「点了没反应」。在入口直接提示。
-          if (isFixedMod(f.modId)) { fixedSkipN++; continue; }
+          if (isFixedMod(f.modId, f.gameId)) { fixedSkipN++; continue; }
+          const result = applyInstance(f);
+          if (result !== null) { if (result) removedN++; else notInN++; continue; }
           const r = unkeepName(rawNameOf(f.mod) || displayNameOf(f.mod), { batch: true });
           if (!r || !r.removed) { notInN++; continue; }
           removedN++;
@@ -9231,7 +9911,7 @@ function main(context) {
       }
       if (removedN > 0) {
         notify({ id: 'modname-zh-unkeep', type: 'success', displayMS: 10000, title: `已取消保留英文 ${removedN} 条`,
-          message: '正在重翻这一批' + (fixedSkipN > 0 ? `；${fixedSkipN} 条已固定跳过` : '') + (notInN > 0 ? `；${notInN} 条本来就不在名单里` : '') + (miss > 0 ? `；${miss} 条没能定位` : '') });
+          message: (names.length ? '正在重翻这一批' : '已取消所选安装项的英文保留') + (fixedSkipN > 0 ? `；${fixedSkipN} 条已固定跳过` : '') + (notInN > 0 ? `；${notInN} 条本来就不在名单里` : '') + (miss > 0 ? `；${miss} 条没能定位` : '') });
       } else if (fixedSkipN > 0) {
         notify({ id: 'modname-zh-unkeep', type: 'info', displayMS: 8000, title: fixedSkipN > 1 ? `${fixedSkipN} 条名字已被固定` : '此名字已被固定', message: '先右键「取消固定」再改回翻译' });
       } else if (notInN > 0) {
@@ -9338,11 +10018,13 @@ function main(context) {
       // 自产通知副本要在 DOM 层第一次扫描前读进来（懒加载放在扫描循环里会同步读盘卡一帧）
       ensureSelfLoaded();
       const domRes = domTranslator.startDomTranslator({
+        canSend: () => !cfgWriteTimer && !cfgUnsaved,
         cfg,
         cache: domCache,
         failCache: failCache,
         termExact: termExact,
         keepEn: new Set(keepEnSetRef),
+        upperBrands: keepUpperSet,
         // 采集是跨会话累积的素材：每次启动都把已有文件读进来，新采的追加在旧素材后面
         collected: readJson(COLLECT_PATH, []),
         statusRef: liveStatus,
@@ -9363,13 +10045,14 @@ function main(context) {
         // 名字译文源（cache.json）。右键动作一律走官方 registerAction，DOM 层不接管右键
         nameGate,
         unfinishedName,
-        nameTranslationOf: nameTranslationOf,
+        nameTranslationOf: (text) => restoredText(text) ? null : nameTranslationOf(text),
         // F-023-36：闸门认出来却没有译文的「名字死路」补翻入口（限流在 requestNameRetranslate 内）
-        requestNameRetranslate: requestNameRetranslate,
+        isRestoredName: restoredText,
+        requestNameRetranslate: (text, guard, signal) => !restoredText(text) && requestNameRetranslate(text, () => !restoredText(text) && (!guard || guard()), signal),
         // F-022-31（0.22）：下载文件名贴名走下载链专用查缓存（先 dlname: 再单向借裸键）。
         // 不给它，DOM 的文件名通道只能走 nameTranslationOf —— 而那条已经**不再**回退扫
         // dlname: 前缀键（口径与 findCacheByStem 对齐），下载行会白丢中文贴屏。
-        dlNameCacheOf: dlNameCacheOf,
+        dlNameCacheOf: (text) => restoredText(text) ? null : dlNameCacheOf(text),
         // 0.18：把同值异义集合注入 DOM 层，isNoise 与列护栏共用同一份判据
         isMetadataValue: isMetadataValue,
         // 出厂固定词/短语（F-019-36）：从 domCache.seed.json 筛出的短词段，常驻内存。
@@ -9387,6 +10070,7 @@ function main(context) {
       }
       domStarted = true;
       // kick 只在新形态下拿得到（老形态返回 undefined，按成功处理）
+      domSyncConfigRef = domRes && domRes.syncConfig;
       domKickRef = (domRes && typeof domRes.kick === 'function') ? domRes.kick : null;
       domRevertRef = (domRes && typeof domRes.revertByMap === 'function') ? domRes.revertByMap : null;
       log('info', 'dom layer started');
@@ -9416,6 +10100,14 @@ function main(context) {
         log('warn', 'startup api never ready', { attempt });
         return;
       }
+      // 注册扩展时宿主可能还没有下载表。留底失败时保留旧版本戳，下次启动重试。
+      if (pendingCacheVersion) {
+        try { resetVersionCache(pendingCacheVersion, st, true); }
+        catch (e) { log('warn', 'download upgrade deferred', String(e)); }
+        if (pendingCacheVersion) log('warn', 'cache reset deferred for download originals');
+      }
+      try { migrateFixedMods(st); } catch (e) { log('warn', 'fixed migration skipped', String(e)); }
+      try { notifyLegacyFixedOnce(); } catch (e) { log('warn', 'fixed legacy notice skipped', String(e)); }
       // 钩子先绑：不依赖 state，也是本段最要紧的一步（绑不上 = 本会话自动翻译失效）
       if (cfg && cfg.enabled) ensureAutoHook();
       // 看门狗：DOM 层模型掉线只会写日志，这里负责把它变成一条铃铛（F-023-48d）
@@ -9557,6 +10249,7 @@ function main(context) {
               Promise.resolve()
                 .then(() => modelPreflight(true))
                 .then((r) => {
+                  if (r && (r.code === 'superseded' || r.code === 'unsaved')) return;
                   lastPreflight = r;
                   if (!r || r.ok) return;
                   const d = describePreflight(r);

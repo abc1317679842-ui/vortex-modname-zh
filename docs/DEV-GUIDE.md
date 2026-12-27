@@ -367,3 +367,8 @@ main()
 - [ ] 部署时 Vortex 未运行；部署后 md5 比对 + 16 文件白名单
 - [ ] 动了配置写盘/读取的：确认「只延迟写文件、内存立即生效」，且读盘处有 `flushCfgWrite()`
 - [ ] 验收只认**屏幕上那个字变没变**，中间日志一条不算
+
+
+## 升级时核对下载记录
+
+跨版测试应使用旧版本缓存和新版本 info.json。分别在清缓存前、重建结束和重启后检查 downloadReview 的下载 ID 与英文原名，并实际执行 restoreAll。restoreOnly 只允许还原，不能绕开 downloadEditGuard。

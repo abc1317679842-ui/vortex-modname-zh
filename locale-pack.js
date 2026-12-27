@@ -1,58 +1,41 @@
 'use strict';
 
-/**
- * locale-pack.js —— Vortex 界面语言包「接管」模块（自包含版）
- *
- * 反编译 app.asar 确认的官方机制：
- *   i18n init 参数：fallbackLng:'en'，fallbackNS:'common'，defaultNS:'common'，
- *                   ns:[common, collection, mod_management, ...]
- *   MultiBackend 只认「一个」来源，优先级写死：
- *     1) <userData>/locales/<lang>/           ← 自定义后端，优先级最高
- *     2) 某一个 type==="translation" 的扩展目录下的 <lang>/
- *     3) <安装目录>/resources/locales/<lang>/  （只有 en）
- *
- * 结论（已用 i18next 实测验证）：
- *   因为 fallbackNS === 'common'，只要 common.json 里有全量词条，
- *   任何 namespace 查不到的 key 都会回退到 common → 命中。
- *   ⇒ 一个 common.json 就能覆盖整个应用，不需要按 namespace 拆文件。
- *
- * 所以本模块：
- *   · 不再读别人的汉化包当基底（译文已在构建期烧进 pack.json）；
- *   · 只写 <userData>/locales/zh/common.json 一个文件；
- *   · 顺手清掉历史版本按 ns 拆出来的冗余文件（避免旧内容遮蔽）。
- *
- * 生效时机：i18n 在扩展加载前就 init 完毕，写完必须重启 Vortex。
- */
-
+// Vortex 优先从 userData/locales/zh 加载，缺失的 namespace 回退到 common。
+// i18n 早于扩展初始化，文件变更后必须重启 Vortex 才能看到结果。
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const LANG = 'zh';
+const GENERATOR = 'vortex-modname-zh';
 const MANIFEST_NAME = '_vortex-modname-zh.json';
+const DISABLED_NAME = '_vortex-modname-zh.disabled';
 const PACK_FILE = 'common.json';
+const LEGACY_BACKUP = /^zh\.backup-(\d+)-(foreign|stale)$/;
+const BACKUP = /^zh\.vortex-modname-zh-backup-[a-zA-Z0-9]+$/;
+const HASH = /^[a-f0-9]{64}$/;
+const DISABLED = Buffer.from('vortex-modname-zh locale disabled\n');
 
-function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
+function encode(value) { return Buffer.from(JSON.stringify(value), 'utf8'); }
+function digest(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
+function same(a, b) { return a === b || (a !== null && b !== null && a.equals(b)); }
+
+function stat(file) {
+  try { return fs.lstatSync(file); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; return null; }
 }
 
-function writeJsonAtomic(file, data) {
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
-  fs.renameSync(tmp, file);
+function readFile(file) {
+  const info = stat(file);
+  if (!info) return null;
+  if (!info.isFile()) throw new Error('不支持的文件类型：' + file);
+  return fs.readFileSync(file);
 }
 
-function isDir(p) {
-  try { return fs.statSync(p).isDirectory(); } catch (e) { return false; }
+function isDir(dir) {
+  try { return fs.statSync(dir).isDirectory(); } catch (e) { return false; }
 }
 
-function listDirs(p) {
-  try {
-    return fs.readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => path.join(p, d.name));
-  } catch (e) { return []; }
-}
-
-/** 解析 %APPDATA%\Vortex（不依赖 vortex-api，任何环境都能跑） */
 function resolveUserData(va) {
   const cands = [];
   try {
@@ -60,227 +43,385 @@ function resolveUserData(va) {
   } catch (e) { /* ignore */ }
   if (process.env.APPDATA) cands.push(path.join(process.env.APPDATA, 'Vortex'));
   if (process.env.HOME) cands.push(path.join(process.env.HOME, '.config', 'Vortex'));
-  for (const c of cands) if (c && isDir(c)) return c;
-  return cands[0];
+  return cands.find((c) => c && isDir(c)) || cands[0];
 }
 
-/** 别人装的中文包目录（只用于状态展示；不再作为基底） */
 function foreignPacks(userData, selfDir) {
-  const out = [];
+  if (!userData) return [];
+  const plugins = path.join(userData, 'plugins');
+  let dirs;
+  try { dirs = fs.readdirSync(plugins, { withFileTypes: true }); } catch (e) { return []; }
   const self = path.resolve(selfDir || '');
-  for (const dir of listDirs(path.join(userData, 'plugins'))) {
-    if (path.resolve(dir) === self) continue;
-    for (const cand of [path.join(dir, LANG), path.join(dir, 'locales', LANG)]) {
-      if (isDir(cand)) out.push(cand);
-    }
-  }
-  return out;
+  return dirs.filter((d) => d.isDirectory()).flatMap((d) => {
+    const dir = path.join(plugins, d.name);
+    return path.resolve(dir) === self ? [] : [path.join(dir, LANG), path.join(dir, 'locales', LANG)].filter(isDir);
+  });
 }
 
-function leaves(obj, acc) {
-  for (const k of Object.keys(obj)) {
-    const v = obj[k];
-    if (v && typeof v === 'object' && !Array.isArray(v)) leaves(v, acc);
-    else if (typeof v === 'string') acc.add(v);
+function inspect(userData) {
+  const parent = path.join(userData, 'locales');
+  const dir = path.join(parent, LANG);
+  for (const folder of [parent, dir]) {
+    const info = stat(folder);
+    if (info && !info.isDirectory()) throw new Error('不支持的目录类型：' + folder);
   }
-  return acc;
+  const packPath = path.join(dir, PACK_FILE);
+  const manifestPath = path.join(dir, MANIFEST_NAME);
+  const disabledPath = path.join(parent, DISABLED_NAME);
+  const rawPack = readFile(packPath);
+  const rawManifest = readFile(manifestPath);
+  const rawDisabled = readFile(disabledPath);
+  if (rawDisabled && !same(DISABLED, rawDisabled)) throw new Error('退出接管状态文件异常：' + disabledPath);
+  let manifest = null;
+  try { if (rawManifest) manifest = JSON.parse(rawManifest); } catch (e) { /* 由归属检查报告 */ }
+  const owned = !!(manifest && manifest.generator === GENERATOR && HASH.test(manifest.hash));
+  const active = owned && rawPack !== null && digest(rawPack) === manifest.hash;
+  return { parent, dir, packPath, manifestPath, disabledPath, rawPack, rawManifest, rawDisabled, manifest, owned, active };
 }
 
-/**
- * 清理历史版本留下的按 namespace 拆分的文件。
- * 只删「内容确实是我们自己写出去的」——判定：该文件所有字符串值都能在我们 pack 里找到。
- */
-function cleanupStaleFiles(targetDir, prev) {
-  // 只删「manifest 明确记录过是我们写的」那些文件。
-  // 以前是按「文件里所有译文都能在我们词库里找到」反推归属，但 pack.json 本身
-  // 就是社区中文包合并来的，别人的小体量 ns 文件极易全部命中 → 被静默删掉，
-  // 用户看到的是「一部分中文一部分英文」。
-  const removed = [];
-  const written = (prev && Array.isArray(prev.written)) ? prev.written : [];
-  for (const f of written) {
-    if (typeof f !== 'string' || f === PACK_FILE || f === MANIFEST_NAME) continue;
-    if (!f.endsWith('.json')) continue;
-    try { fs.unlinkSync(path.join(targetDir, f)); removed.push(f); } catch (e) { /* ignore */ }
+function writeFile(file, bytes) {
+  if (bytes === null) {
+    fs.unlinkSync(file);
+    return;
   }
-  return removed;
+  const temp = file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  fs.writeFileSync(temp, bytes, { flag: 'wx' });
+  try { fs.renameSync(temp, file); }
+  finally { if (stat(temp)) fs.unlinkSync(temp); }
 }
 
-/** 备份目录只留最近 3 个，避免长期堆积 */
-function pruneBackups(localesDir) {
+function commit(changes) {
+  const applied = [];
   try {
-    const baks = fs.readdirSync(localesDir).filter((d) => d.startsWith(LANG + '.backup-')).sort();
-    while (baks.length > 3) {
-      const gone = baks.shift();
-      try { fs.rmSync(path.join(localesDir, gone), { recursive: true, force: true }); } catch (e) { /* ignore */ }
-    }
-  } catch (e) { /* ignore */ }
-}
-
-/**
- * 写入/更新语言包。
- * @returns {{changed:boolean, reason:string, entries:number, dir:string, removed:string[]}}
- */
-function build(opts) {
-  const { userData, selfDir, pack, log, force } = opts;
-  const targetDir = path.join(userData, 'locales', LANG);
-  const target = path.join(targetDir, PACK_FILE);
-  const manifestPath = path.join(targetDir, MANIFEST_NAME);
-
-  // 空包守卫（review4-M2）：上游解析失败/被清空后误调 build，会把用户机器上的好
-  // 语言包整份覆盖成 {}，界面悄悄回到英文且没有备份。空包一律拒写。
-  if (!pack || Object.keys(pack).length === 0) {
-    if (log) log('error', 'locale pack: empty pack, rebuild refused', {});
-    return { changed: false, reason: 'empty-pack', entries: 0, dir: targetDir, removed: [] };
-  }
-
-  const payload = JSON.stringify(pack);
-  let prevRaw = null;
-  try { prevRaw = fs.readFileSync(target, 'utf8'); } catch (e) { /* ignore */ }
-  const prev = readJson(manifestPath);
-
-  if (!force && prevRaw === payload && prev && isDir(targetDir)) {
-    return { changed: false, reason: 'up-to-date', entries: prev.entries || 0, dir: targetDir, removed: [] };
-  }
-
-  // 写入前先确认「磁盘上这份还是我们上次写的那份吗」，不是就先备份。
-  // 以前只在首次接管时备份：接管之后再装别的中文包，下次启动会被我们整份覆盖，
-  // 而且没有备份、restore 的哈希也对不上 —— 对方那份永久丢失。
-  try {
-    if (isDir(targetDir)) {
-      const curPath = path.join(targetDir, PACK_FILE);
-      let foreignFiles = [];
-      if (!prev) {
-        // 首次接管：目录里别人的 json 都备份（可能是按 namespace 拆分的旧语言包）
-        foreignFiles = fs.readdirSync(targetDir).filter((f) => f.endsWith('.json') && f !== MANIFEST_NAME);
-      } else if (fs.existsSync(curPath)) {
-        const cur = fs.readFileSync(curPath, 'utf8');
-        const h = crypto.createHash('sha256').update(cur, 'utf8').digest('hex');
-        if (!prev.hash || h !== prev.hash) foreignFiles = [PACK_FILE];   // 被别的包改过
-      }
-      if (foreignFiles.length > 0) {
-        const bak = path.join(userData, 'locales', `${LANG}.backup-${Date.now()}-foreign`);
-        fs.mkdirSync(bak, { recursive: true });
-        for (const f of foreignFiles) fs.copyFileSync(path.join(targetDir, f), path.join(bak, f));
-        if (log) log('info', 'locale pack: backed up foreign files', { bak, files: foreignFiles });
-        pruneBackups(path.join(userData, 'locales'));
-      }
+    for (const change of changes) {
+      const { file, before, after } = change;
+      if (same(before, after)) continue;
+      if (!same(readFile(file), before)) throw new Error('操作期间文件已变更：' + file);
+      writeFile(file, after);
+      applied.push(change);
     }
   } catch (e) {
-    // 备份不成功就不要覆盖别人的东西
-    if (log) log('error', 'locale pack: backup failed, rebuild aborted', String(e));
-    return { changed: false, reason: 'backup-failed', entries: 0, dir: targetDir, removed: [] };
+    const unrecovered = [];
+    for (const { file, before, after } of applied.reverse()) {
+      try {
+        if (!same(readFile(file), after)) throw new Error('modified');
+        writeFile(file, before);
+      } catch (rollbackError) { unrecovered.push(file); }
+    }
+    e.unrecovered = unrecovered;
+    throw e;
   }
+}
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  writeJsonAtomic(target, pack);
+function fileName(name) {
+  return typeof name === 'string' && /^[a-z0-9_.-]+\.json$/i.test(name) && name.toLowerCase() !== MANIFEST_NAME;
+}
 
-  // 一次性迁移：老版本按 namespace 拆文件写（manifest 没有 mode 字段即是老格式）。
-  // 残留的 ns 文件会遮蔽 common.json 里的新词条——i18next 先查请求的 ns、找不到才
-  // 回退 common，旧 ns 文件里同名 key 的旧译文优先显示。而 cleanupStaleFiles 依赖的
-  // manifest.written 对历史用户永远不存在（老 manifest 从来没写过这个字段），
-  // 按「manifest 是我们产的旧格式」判定，**先备份再删**，归属存疑也不丢数据。
-  let migrated = [];
-  if (prev && prev.generator === 'vortex-modname-zh' && !prev.mode) {
-    try {
-      const leftovers = fs.readdirSync(targetDir)
-        .filter((f) => f.endsWith('.json') && f !== PACK_FILE && f !== MANIFEST_NAME);
-      if (leftovers.length > 0) {
-        const bak = path.join(userData, 'locales', `${LANG}.backup-${Date.now()}-stale`);
-        fs.mkdirSync(bak, { recursive: true });
-        for (const f of leftovers) fs.copyFileSync(path.join(targetDir, f), path.join(bak, f));
-        for (const f of leftovers) {
-          try { fs.unlinkSync(path.join(targetDir, f)); migrated.push(f); } catch (e) { /* ignore */ }
+function legacyDirs(parent) {
+  return stat(parent) ? fs.readdirSync(parent).filter((name) => name.startsWith('zh.backup-')) : [];
+}
+
+function backupDirs(parent) {
+  return stat(parent) ? fs.readdirSync(parent)
+    .filter((name) => name.startsWith('zh.backup-') || BACKUP.test(name))
+    .map((name) => path.join(parent, name)) : [];
+}
+
+// 旧版日志只用于将备份与一次成功写入关联。读档始终受本用户 locales 目录和文件清单约束。
+function legacyBuilds(historyPath) {
+  if (!historyPath) return [];
+  const builds = [];
+  let events = [];
+  for (const file of [historyPath + '.1', historyPath]) {
+    const info = stat(file);
+    if (!info || !info.isFile() || info.size > 1024 * 1024) continue;
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const match = line.match(/^(\S+) \[(info|warn|error)\] (locale pack(?:: backed up foreign files|: migrated stale ns files| built| failed|: backup failed, rebuild aborted|: stale migration failed)) (.*)$/);
+      if (!match) continue;
+      const [, time, level, action, body] = match;
+      if (level !== 'info') { events = []; continue; }
+      let data;
+      try { data = JSON.parse(body); } catch (e) { events = []; continue; }
+      if (!data || typeof data !== 'object') { events = []; continue; }
+      if (action === 'locale pack built') {
+        if (data.reason === 'created' || data.reason === 'updated') {
+          builds.push({ time: Date.parse(time), entries: data.entries, reason: data.reason, events });
         }
-        if (log) log('info', 'locale pack: migrated stale ns files', { files: migrated, bak });
-        pruneBackups(path.join(userData, 'locales'));
+        events = [];
+      } else {
+        events.push({ time: Date.parse(time), kind: action.includes('foreign') ? 'foreign' : 'stale', bak: data.bak, files: data.files });
       }
-    } catch (e) { if (log) log('warn', 'locale pack: stale migration failed', String(e)); }
+    }
   }
-
-  // 新格式 manifest 的 written 里记着我们实际写过的文件；当前版本只写 common.json
-  // （这个循环实际是空转），机制留着防止将来又拆文件时留残留。
-  const removed = cleanupStaleFiles(targetDir, prev);
-
-  let entries = 0;
-  const count = (o) => { for (const k of Object.keys(o)) { const v = o[k]; if (v && typeof v === 'object') count(v); else if (typeof v === 'string') entries++; } };
-  count(pack);
-
-  writeJsonAtomic(manifestPath, {
-    generator: 'vortex-modname-zh',
-    mode: 'single-file',          // 新格式标记：只写 common.json 一个文件
-    written: [PACK_FILE],         // 本次实际写出去的文件（供未来版本清理残留）
-    migrated,                     // 本次从旧版 ns 拆分格式迁移走的残留文件
-    entries,
-    bytes: Buffer.byteLength(payload, 'utf8'),
-    // 哈希用来回答「现在磁盘上这份 common.json 还是我们写的吗」。
-    // 用户之后可能又装/覆盖了别的中文包，那时 restore 不该替别人做决定。
-    hash: crypto.createHash('sha256').update(payload, 'utf8').digest('hex'),
-    file: PACK_FILE,
-    foreign: foreignPacks(userData, selfDir),
-    builtAt: new Date().toISOString(),
-  });
-
-  return { changed: true, reason: prev ? 'updated' : 'created', entries, dir: targetDir, removed, migrated };
+  return builds;
 }
 
-/** 移除接管：删掉我们的文件，有备份就还原 */
+function readBackup(parent, backupDir, name) {
+  if (!BACKUP.test(backupDir) && !LEGACY_BACKUP.test(backupDir)) return null;
+  const dir = path.join(parent, backupDir);
+  const info = stat(dir);
+  return info && info.isDirectory() ? readFile(path.join(dir, name)) : null;
+}
+
+// Windows 文件时间与同次写入后的 JS 日志实测可相差 1ms。只给文件时间留量，
+// 日志顺序、清单 builtAt、目录名时间及整批文件校验仍按原规则。
+function modifiedAfter(info, loggedAt) {
+  return Math.floor(info.mtimeMs) > loggedAt + 2;
+}
+
+function legacyFiles(state, historyPath) {
+  const { parent, manifest, manifestPath } = state;
+  const dirs = legacyDirs(parent);
+  const migrated = Array.isArray(manifest.migrated) ? manifest.migrated : [];
+  const written = Array.isArray(manifest.written) ? manifest.written : [];
+  const backupConflicts = dirs.map((name) => path.join(parent, name));
+  const ambiguous = { files: [], conflicts: backupConflicts.length ? backupConflicts : [manifestPath] };
+  if (!dirs.length && !migrated.length && !written.some((name) => name !== PACK_FILE)) {
+    return { files: [], conflicts: [] };
+  }
+  if (written.some((name) => name !== PACK_FILE)) return ambiguous;
+  let builds;
+  try { builds = legacyBuilds(historyPath); } catch (e) { return ambiguous; }
+  const current = builds[builds.length - 1];
+  const builtAt = Date.parse(manifest.builtAt);
+  if (!current || !Number.isFinite(builtAt) || !Number.isFinite(current.time) || current.time < builtAt
+      || modifiedAfter(stat(manifestPath), current.time) || current.entries !== manifest.entries) return ambiguous;
+
+  // 旧日志只证明连续且能锚定至当前 manifest 的一次接管。新旧 common/namespace 不跨代拼接。
+  let start = builds.length - 1;
+  while (start > 0 && builds[start].reason !== 'created') start--;
+  const lifecycle = builds.slice(start);
+  const withBackups = lifecycle.filter((build) => build.events.length > 0);
+  if (withBackups.length !== 1) return ambiguous;
+  const transaction = withBackups[0];
+  const events = transaction.events;
+  if (events.length > 2 || (events.length === 2 && (events[0].kind !== 'foreign' || events[1].kind !== 'stale'))) return ambiguous;
+  const linked = new Set(events.filter((event) => typeof event.bak === 'string').map((event) => path.basename(event.bak)));
+  const older = dirs.filter((name) => !linked.has(name) && Number(LEGACY_BACKUP.exec(name)?.[1]) <= current.time);
+  // 日志轮转可能恰好丢掉同次的第一条备份记录。遇到未绑定的另一半时保留现状。
+  if (!events.some((event) => event.kind === 'foreign') && older.some((name) => name.endsWith('-foreign'))) return ambiguous;
+  if (!events.some((event) => event.kind === 'stale') && older.some((name) => name.endsWith('-stale')
+    && (lifecycle[0].reason !== 'created' || Number(LEGACY_BACKUP.exec(name)[1]) >= lifecycle[0].time))) return ambiguous;
+  const files = [];
+  for (const { time, kind, bak, files: names } of events) {
+    if (typeof bak !== 'string' || !Array.isArray(names) || !names.length
+        || !names.every(fileName) || new Set(names.map((name) => name.toLowerCase())).size !== names.length) return ambiguous;
+    const backupDir = path.basename(bak);
+    const prefix = LEGACY_BACKUP.exec(backupDir);
+    if (!prefix || prefix[2] !== kind || !dirs.includes(backupDir)
+        || path.relative(path.resolve(parent), path.resolve(bak)) !== backupDir
+        || !Number.isFinite(time) || Number(prefix[1]) > time || time > transaction.time) return ambiguous;
+    const folder = path.join(parent, backupDir);
+    const info = stat(folder);
+    if (!info || !info.isDirectory() || modifiedAfter(info, transaction.time)
+        || fs.readdirSync(folder).sort().join('\0') !== [...names].sort().join('\0')) return ambiguous;
+    if (kind === 'stale') {
+      if (names.includes(PACK_FILE) || (transaction === current
+          && [...names].sort().join('\0') !== [...migrated].sort().join('\0'))) return ambiguous;
+    } else if (events.length === 2 && (names.length !== 1 || names[0] !== PACK_FILE)) return ambiguous;
+    for (const name of names) {
+      // 旧版首次接管备份了所有 namespace，但只写过 common。
+      if (kind === 'foreign' && name !== PACK_FILE) continue;
+      const file = path.join(folder, name);
+      const info = stat(file);
+      if (!info || !info.isFile() || modifiedAfter(info, transaction.time)) return ambiguous;
+      const bytes = readBackup(parent, backupDir, name);
+      if (bytes === null) return ambiguous;
+      files.push({ name, before: { backupDir, hash: digest(bytes) }, after: kind === 'foreign' ? manifest.hash : null });
+    }
+  }
+  if (migrated.length && !events.some((event) => event.kind === 'stale')) return ambiguous;
+  return { files, conflicts: [] };
+}
+
+function recordedFiles(state, historyPath) {
+  const { manifest, manifestPath } = state;
+  // 更新插件自己的 common 不等于证明旧备份归属。即使备份目录后来消失，也不能据此删除 common。
+  if (manifest.pendingLegacyBackup) {
+    return { files: [], conflicts: [manifestPath, ...backupDirs(state.parent)] };
+  }
+  if (manifest.schema !== 2) {
+    if (manifest.schema === undefined) return legacyFiles(state, historyPath);
+    return { files: [], conflicts: [manifestPath] };
+  }
+  const { files } = manifest;
+  const valid = Array.isArray(files) && files.every((record) => record && fileName(record.name)
+    && (record.name === PACK_FILE ? record.after === manifest.hash : record.after === null)
+    && (record.before === null ? record.name === PACK_FILE : record.before
+      && typeof record.before.backupDir === 'string'
+      && (BACKUP.test(record.before.backupDir) || LEGACY_BACKUP.test(record.before.backupDir))
+      && HASH.test(record.before.hash)))
+    && new Set(files.map(({ name }) => name.toLowerCase())).size === files.length
+    && files.some(({ name }) => name === PACK_FILE);
+  return valid ? { files, conflicts: [] } : { files: [], conflicts: [manifestPath] };
+}
+
+function failure(opts, result, reason, details) {
+  if (opts.log) opts.log('warn', 'locale pack: ' + reason, details);
+  return { ...result, ok: false, reason, ...details };
+}
+
+function build(opts) {
+  const { userData, selfDir, pack, manual, force, historyPath } = opts;
+  const result = { changed: false, entries: 0, removed: [], backupDirs: [] };
+  if (!userData) return failure(opts, result, 'no-userdata', {});
+  const dir = path.join(userData, 'locales', LANG);
+  result.dir = dir;
+  let errorReason = 'error';
+  try {
+    const state = inspect(userData);
+    const { parent, packPath, manifestPath, disabledPath, rawPack, rawManifest, rawDisabled, active, manifest } = state;
+    if (rawDisabled && !manual) return { ...result, ok: false, reason: 'disabled' };
+    if (!pack || typeof pack !== 'object' || Array.isArray(pack) || Object.keys(pack).length === 0) {
+      return failure(opts, result, 'empty-pack', {});
+    }
+    if (rawManifest && (!state.owned || (rawPack && !active))) {
+      return failure(opts, result, 'conflict', { conflicts: [state.owned ? packPath : manifestPath, ...backupDirs(parent)] });
+    }
+    let backup = null;
+    if (rawPack && !rawManifest && !rawDisabled) {
+      const backups = backupDirs(parent);
+      backup = backups.find((folder) => BACKUP.test(path.basename(folder))
+        && same(rawPack, readBackup(parent, path.basename(folder), PACK_FILE)));
+      if (backups.length && !backup) return failure(opts, result, 'conflict', { conflicts: [packPath, ...backups] });
+    }
+    const payload = encode(pack);
+    const history = rawManifest ? recordedFiles(state, historyPath) : { files: [], conflicts: [] };
+    // 日志已轮转的单文件包：仅更新有清单和字节哈希证明的 common。
+    // 不接管旧备份，不拼接 namespace，恢复仍须有完整证据。
+    const dirs = history.conflicts.length ? legacyDirs(parent) : [];
+    const updateOnly = history.conflicts.length && active && manifest.schema === undefined
+      && manifest.mode === 'single-file' && manifest.file === PACK_FILE
+      && manifest.bytes === rawPack.length && Array.isArray(manifest.written)
+      && manifest.written.length === 1 && manifest.written[0] === PACK_FILE
+      && Array.isArray(manifest.migrated) && !manifest.migrated.length
+      && dirs.length === 1 && LEGACY_BACKUP.exec(dirs[0])?.[2] === 'foreign'
+      && (!manifest.pendingLegacyBackup || manifest.pendingLegacyBackup === dirs[0])
+      && stat(path.join(parent, dirs[0]))?.isDirectory();
+    if (history.conflicts.length && !updateOnly) {
+      return failure(opts, result, 'conflict', { conflicts: history.conflicts });
+    }
+    if (!force && active && same(rawPack, payload) && !rawDisabled && (manifest.schema === 2 || updateOnly)) {
+      return { ...result, ok: true, reason: 'up-to-date', entries: manifest.entries };
+    }
+
+    fs.mkdirSync(dir, { recursive: true });
+    const previous = history.files.find(({ name }) => name === PACK_FILE);
+    let before = previous ? previous.before : null;
+    if (backup) {
+      result.backupDirs.push(backup);
+      before = { backupDir: path.basename(backup), hash: digest(rawPack) };
+    } else if (!rawManifest && rawPack) {
+      errorReason = 'backup-failed';
+      const prefix = 'zh.vortex-modname-zh-stage-';
+      const staged = fs.mkdtempSync(path.join(parent, prefix));
+      result.backupDirs.push(staged);
+      const saved = path.join(staged, PACK_FILE);
+      fs.writeFileSync(saved, rawPack, { flag: 'wx' });
+      const check = readFile(saved);
+      if (!same(check, rawPack)) throw new Error('备份校验失败：' + saved);
+      const backupDir = 'zh.vortex-modname-zh-backup-' + path.basename(staged).slice(prefix.length);
+      const folder = path.join(parent, backupDir);
+      fs.renameSync(staged, folder);
+      result.backupDirs[0] = folder;
+      before = { backupDir, hash: digest(check) };
+      errorReason = 'error';
+    }
+    const hash = digest(payload);
+    const files = [...history.files.filter(({ name }) => name !== PACK_FILE), { name: PACK_FILE, before, after: hash }];
+    function count(value) {
+      if (typeof value === 'string') return 1;
+      return value && typeof value === 'object' ? Object.values(value).reduce((total, v) => total + count(v), 0) : 0;
+    }
+    const next = {
+      generator: GENERATOR, schema: 2, mode: 'single-file', written: [PACK_FILE], entries: count(pack),
+      bytes: payload.length, hash, file: PACK_FILE, foreign: foreignPacks(userData, selfDir),
+      builtAt: new Date().toISOString(), files,
+    };
+    if (updateOnly) {
+      delete next.schema;
+      delete next.files;
+      next.migrated = [];
+      next.pendingLegacyBackup = dirs[0];
+    }
+    commit([
+      { file: packPath, before: rawPack, after: payload },
+      { file: manifestPath, before: rawManifest, after: encode(next) },
+      { file: disabledPath, before: rawDisabled, after: null },
+    ]);
+    const changed = !active || !same(rawPack, payload) || !!rawDisabled;
+    return { ...result, ok: true, changed, reason: changed ? (rawManifest ? 'updated' : 'created') : 'up-to-date', entries: next.entries };
+  } catch (e) {
+    return failure(opts, result, errorReason, { error: String(e), conflicts: e.unrecovered || [] });
+  }
+}
+
 function restore(opts) {
-  const { userData } = opts;
-  const targetDir = path.join(userData, 'locales', LANG);
-  const manifestPath = path.join(targetDir, MANIFEST_NAME);
-  // 只删「确实是我们写的」那份：manifest 里的哈希对得上才动手。
-  // 用户可能后来又装了别的中文包（同样叫 common.json），无条件 unlink 等于替别人做决定。
-  // manifest 缺失 / 无 hash / 读取出错 → 无法证明归属 → **不动 common.json**，只删 manifest。
-  // 以前这三种情况默认 mine=true，会把别人后装的包静默删掉（restore 路径不做备份，
- // 删掉即不可恢复），与 build()「归属不明就不动」的保守策略自相矛盾。
-  const manifest = readJson(manifestPath);
-  const packPath = path.join(targetDir, PACK_FILE);
-  let mine = false;
+  const { userData, historyPath } = opts;
+  const result = { removed: 0, restoredFiles: [], restoredFrom: null, backupDirs: [], conflicts: [], keptPack: false, emptied: false };
+  if (!userData) return failure(opts, result, 'no-userdata', {});
+  result.dir = path.join(userData, 'locales', LANG);
   try {
-    if (manifest && manifest.hash && fs.existsSync(packPath)) {
-      const cur = fs.readFileSync(packPath, 'utf8');
-      mine = crypto.createHash('sha256').update(cur, 'utf8').digest('hex') === manifest.hash;
+    const state = inspect(userData);
+    const { parent, dir, packPath, manifestPath, disabledPath, rawPack, rawManifest, rawDisabled, active } = state;
+    if (!rawManifest && rawDisabled) return { ...result, ok: true, reason: 'already-disabled', keptPack: !!rawPack };
+    if ((rawPack || rawManifest) && !active) {
+      return failure(opts, result, 'conflict', { keptPack: !!rawPack, conflicts: [state.owned || !rawManifest ? packPath : manifestPath, ...backupDirs(parent)] });
     }
-  } catch (e) { mine = false; }
-
-  let removed = 0;
-  for (const f of (mine ? [PACK_FILE, MANIFEST_NAME] : [MANIFEST_NAME])) {
-    try { fs.unlinkSync(path.join(targetDir, f)); removed++; } catch (e) { /* ignore */ }
-  }
-
-  let restoredFrom = null;
-  try {
-    const parent = path.join(userData, 'locales');
-    const baks = fs.readdirSync(parent).filter((d) => d.startsWith(LANG + '.backup-')).sort();
-    // 只有当「现在这份文件还是我们写的」时才回灌备份。
-    // 否则说明用户后来又装了/换了别的中文包，用我们那份旧备份盖回去等于把人家刚装的东西冲掉。
-    if (mine && baks.length > 0) {
-      const bak = path.join(parent, baks[baks.length - 1]);
-      fs.mkdirSync(targetDir, { recursive: true });
-      for (const f of fs.readdirSync(bak)) {
-        try { fs.copyFileSync(path.join(bak, f), path.join(targetDir, f)); } catch (e) { /* ignore */ }
+    const history = rawManifest ? recordedFiles(state, historyPath) : { files: [], conflicts: [] };
+    if (history.conflicts.length) return failure(opts, result, 'conflict', { conflicts: history.conflicts });
+    const changes = [];
+    const restoredFiles = [];
+    const restoredDirs = new Set();
+    const conflicts = [];
+    const records = [...history.files];
+    if (active && !records.some(({ name }) => name === PACK_FILE)) records.push({ name: PACK_FILE, before: null, after: state.manifest.hash });
+    for (const { name, before, after } of records) {
+      const file = path.join(dir, name);
+      const current = readFile(file);
+      if (after === null ? current !== null : current === null || digest(current) !== after) {
+        conflicts.push(file);
+        continue;
       }
-      restoredFrom = bak;
+      let next = null;
+      if (before) {
+        const folder = path.join(parent, before.backupDir);
+        restoredDirs.add(folder);
+        next = readBackup(parent, before.backupDir, name);
+        if (next === null || digest(next) !== before.hash) {
+          conflicts.push(path.join(folder, name));
+          continue;
+        }
+        restoredFiles.push(name);
+      }
+      changes.push({ file, before: current, after: next });
     }
-  } catch (e) { /* ignore */ }
+    result.backupDirs = [...restoredDirs];
+    if (conflicts.length) return failure(opts, result, 'conflict', { conflicts });
 
-  let emptied = false;
-  try {
-    if (fs.readdirSync(targetDir).length === 0) { fs.rmdirSync(targetDir); emptied = true; }
-  } catch (e) { /* ignore */ }
-
-  // keptPack：磁盘上有 common.json 但我们没能证明是归属自己 → 没删，让调用方告知用户
-  const keptPack = !mine && fs.existsSync(packPath);
-  return { removed, restoredFrom, emptied, dir: targetDir, keptPack };
+    if (!stat(parent)) fs.mkdirSync(parent, { recursive: true });
+    commit([
+      { file: disabledPath, before: rawDisabled, after: DISABLED },
+      ...changes,
+      { file: manifestPath, before: rawManifest, after: null },
+    ]);
+    let emptied = false;
+    try { fs.rmdirSync(dir); emptied = true; } catch (e) { /* 保留任何其他语言文件 */ }
+    const removed = changes.filter(({ after }) => after === null).length + Number(!!rawManifest);
+    return { ...result, ok: true, reason: 'restored', removed, restoredFiles, restoredFrom: result.backupDirs[0] || null, emptied };
+  } catch (e) {
+    return failure(opts, result, 'error', { error: String(e), conflicts: e.unrecovered || [] });
+  }
 }
 
-/** 只读状态（给设置页展示，不写盘） */
 function status(opts) {
   const { userData, selfDir } = opts;
-  const targetDir = path.join(userData, 'locales', LANG);
-  const manifest = readJson(path.join(targetDir, MANIFEST_NAME));
-  const active = isDir(targetDir) && fs.existsSync(path.join(targetDir, PACK_FILE));
-  return { active, dir: targetDir, manifest, foreign: foreignPacks(userData, selfDir), userData };
+  const result = { dir: userData && path.join(userData, 'locales', LANG), active: false, disabled: false, manifest: null, foreign: [], userData };
+  if (!userData) return result;
+  try {
+    const { active, manifest, rawDisabled } = inspect(userData);
+    return { ...result, active, disabled: !!rawDisabled, manifest, foreign: foreignPacks(userData, selfDir) };
+  } catch (e) { return { ...result, error: String(e) }; }
 }
 
 module.exports = { build, restore, status, resolveUserData, foreignPacks, LANG, PACK_FILE };
